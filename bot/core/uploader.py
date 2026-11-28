@@ -48,11 +48,9 @@ from bot.core.cleaner import remove_path
 logger = logging.getLogger(__name__)
 
 # Concurrency semaphore to allow simultaneous uploads without hitting Telegram flood limits or DC5 socket drops
-_UPLOAD_SEMAPHORE = asyncio.Semaphore(2)
+_UPLOAD_SEMAPHORE = asyncio.Semaphore(4)
 # Concurrency semaphore to prevent multiple ffmpeg/ffprobe tasks from pinning CPU at 100%
 _METADATA_SEMAPHORE = asyncio.Semaphore(4)
-# Serial lock for dump channel uploads to prevent simultaneous API hammer & 420 FLOOD_WAIT
-_DUMP_RELAY_LOCK = asyncio.Lock()
 # Per-chat delivery lock to guarantee sequential message delivery and prevent interleaving
 _CHAT_DELIVERY_LOCKS: dict[int, asyncio.Lock] = {}
 
@@ -254,76 +252,75 @@ async def upload_file(
 
     max_upload_retries = 3
 
-    async with get_chat_delivery_lock(chat_id):
-        async with _UPLOAD_SEMAPHORE:
-            generated_thumb = None
-            try:
-                if not as_document and file_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
-                    file_path, duration, width, height, generated_thumb, actual_thumb = await prepare_video_upload_data(
-                        file_path, custom_thumb
-                    )
-                    video_uploaded = False
-                    for video_attempt in range(1, max_upload_retries + 1):
-                        try:
-                            sent = await client.send_video(
-                                chat_id=chat_id,
-                                video=str(file_path),
-                                caption=caption,
-                                duration=duration,
-                                width=width,
-                                height=height,
-                                thumb=actual_thumb,
-                                supports_streaming=True,
-                                progress=progress_callback
-                            )
-                            return sent
-                        except FloodWait as fw:
-                            logger.warning(
-                                f"Telegram FloodWait in send_video: sleeping {fw.value + 1}s (attempt {video_attempt}/{max_upload_retries})"
-                            )
-                            await asyncio.sleep(fw.value + 1)
-                        except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
-                            logger.warning(
-                                f"MTProto media session/network disconnect during send_video for {file_path.name} ({net_err}). "
-                                f"Waiting 4s for session auto-reconnect before retry (attempt {video_attempt}/{max_upload_retries})..."
-                            )
-                            await asyncio.sleep(4.0)
-                        except Exception as e:
-                            logger.warning(f"send_video error on {file_path.name}: {e} (attempt {video_attempt}/{max_upload_retries})")
-                            if video_attempt == max_upload_retries:
-                                logger.warning(f"send_video exhausted retries ({e}); falling back to send_document for {file_path.name}")
-                                break
-                            await asyncio.sleep(3.0)
-
-                # Fallback to document upload if as_document=True or if video streaming repeatedly failed
-                doc_thumb = str(custom_thumb) if (custom_thumb and Path(custom_thumb).exists() and Path(custom_thumb).stat().st_size > 0) else None
-                for doc_attempt in range(1, max_upload_retries + 1):
+    async with _UPLOAD_SEMAPHORE:
+        generated_thumb = None
+        try:
+            if not as_document and file_path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}:
+                file_path, duration, width, height, generated_thumb, actual_thumb = await prepare_video_upload_data(
+                    file_path, custom_thumb
+                )
+                video_uploaded = False
+                for video_attempt in range(1, max_upload_retries + 1):
                     try:
-                        sent = await client.send_document(
+                        sent = await client.send_video(
                             chat_id=chat_id,
-                            document=str(file_path),
+                            video=str(file_path),
                             caption=caption,
-                            thumb=doc_thumb,
+                            duration=duration,
+                            width=width,
+                            height=height,
+                            thumb=actual_thumb,
+                            supports_streaming=True,
                             progress=progress_callback
                         )
                         return sent
                     except FloodWait as fw:
                         logger.warning(
-                            f"Telegram FloodWait in send_document: sleeping {fw.value + 1}s (attempt {doc_attempt}/{max_upload_retries})"
+                            f"Telegram FloodWait in send_video: sleeping {fw.value + 1}s (attempt {video_attempt}/{max_upload_retries})"
                         )
                         await asyncio.sleep(fw.value + 1)
                     except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
-                        logger.warning(f"Network error during send_document: {net_err}, retrying in 3s...")
-                        await asyncio.sleep(3.0)
+                        logger.warning(
+                            f"MTProto media session/network disconnect during send_video for {file_path.name} ({net_err}). "
+                            f"Waiting 4s for session auto-reconnect before retry (attempt {video_attempt}/{max_upload_retries})..."
+                        )
+                        await asyncio.sleep(4.0)
                     except Exception as e:
-                        if doc_attempt == max_upload_retries:
-                            raise
-                        logger.warning(f"send_document error ({e}), retrying in 2s...")
-                        await asyncio.sleep(2.0)
+                        logger.warning(f"send_video error on {file_path.name}: {e} (attempt {video_attempt}/{max_upload_retries})")
+                        if video_attempt == max_upload_retries:
+                            logger.warning(f"send_video exhausted retries ({e}); falling back to send_document for {file_path.name}")
+                            break
+                        await asyncio.sleep(3.0)
 
-            finally:
-                if generated_thumb and generated_thumb.exists():
-                    remove_path(generated_thumb)
+            # Fallback to document upload if as_document=True or if video streaming repeatedly failed
+            doc_thumb = str(custom_thumb) if (custom_thumb and Path(custom_thumb).exists() and Path(custom_thumb).stat().st_size > 0) else None
+            for doc_attempt in range(1, max_upload_retries + 1):
+                try:
+                    sent = await client.send_document(
+                        chat_id=chat_id,
+                        document=str(file_path),
+                        caption=caption,
+                        thumb=doc_thumb,
+                        progress=progress_callback
+                    )
+                    return sent
+                except FloodWait as fw:
+                    logger.warning(
+                        f"Telegram FloodWait in send_document: sleeping {fw.value + 1}s (attempt {doc_attempt}/{max_upload_retries})"
+                    )
+                    await asyncio.sleep(fw.value + 1)
+                except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
+                    logger.warning(f"Network error during send_document: {net_err}, retrying in 3s...")
+                    await asyncio.sleep(3.0)
+                except Exception as e:
+                    if doc_attempt == max_upload_retries:
+                        raise
+                    logger.warning(f"send_document error ({e}), retrying in 2s...")
+                    await asyncio.sleep(2.0)
+
+        finally:
+            if generated_thumb and generated_thumb.exists():
+                remove_path(generated_thumb)
 
 
 async def upload_video_albums(
@@ -427,47 +424,43 @@ async def upload_single_to_dump(
     sent = None
     max_retries = 3
 
-    # Serialize dump channel uploads to prevent multiple simultaneous sends hitting Telegram flood limits
-    async with _DUMP_RELAY_LOCK:
-        async with _UPLOAD_SEMAPHORE:
-            try:
-                for attempt in range(1, max_retries + 1):
-                    try:
-                        sent = await client.send_video(
-                            chat_id=dump_chat_id,
-                            video=str(file_path),
-                            caption=caption,
-                            duration=duration,
-                            width=width,
-                            height=height,
-                            thumb=actual_thumb,
-                            supports_streaming=True,
-                            progress=progress_callback
-                        )
-                        break
-                    except FloodWait as fw:
-                        logger.warning(
-                            f"Telegram FloodWait in dump relay: sleeping {fw.value + 1}s (attempt {attempt}/{max_retries})"
-                        )
-                        await asyncio.sleep(fw.value + 1)
-                    except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
-                        logger.warning(
-                            f"Telegram session drop in dump relay ({net_err}). Waiting 4s to auto-reconnect (attempt {attempt}/{max_retries})..."
-                        )
-                        await asyncio.sleep(4)
-                    except Exception as e:
-                        if attempt == max_retries:
-                            raise e
-                        logger.warning(f"send_video error in dump relay ({e}), retrying in 3s...")
-                        await asyncio.sleep(3)
-            finally:
-                if generated_thumb and generated_thumb.exists():
-                    remove_path(generated_thumb)
-                # CRITICAL: Only delete local video file once upload actually succeeded!
-                if sent is not None:
-                    remove_path(file_path)
-                    # Gentle pacing between successive dump relay uploads to prevent Telegram FloodWait
-                    await asyncio.sleep(1.0)
+    async with _UPLOAD_SEMAPHORE:
+        try:
+            for attempt in range(1, max_retries + 1):
+                try:
+                    sent = await client.send_video(
+                        chat_id=dump_chat_id,
+                        video=str(file_path),
+                        caption=caption,
+                        duration=duration,
+                        width=width,
+                        height=height,
+                        thumb=actual_thumb,
+                        supports_streaming=True,
+                        progress=progress_callback
+                    )
+                    break
+                except FloodWait as fw:
+                    logger.warning(
+                        f"Telegram FloodWait in dump relay: sleeping {fw.value + 1}s (attempt {attempt}/{max_retries})"
+                    )
+                    await asyncio.sleep(fw.value + 1)
+                except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
+                    logger.warning(
+                        f"Telegram session drop in dump relay ({net_err}). Waiting 4s to auto-reconnect (attempt {attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(4)
+                except Exception as e:
+                    if attempt == max_retries:
+                        raise e
+                    logger.warning(f"send_video error in dump relay ({e}), retrying in 3s...")
+                    await asyncio.sleep(3)
+        finally:
+            if generated_thumb and generated_thumb.exists():
+                remove_path(generated_thumb)
+            # CRITICAL: Only delete local video file once upload actually succeeded!
+            if sent is not None:
+                remove_path(file_path)
 
     if not sent:
         raise RuntimeError(f"Failed to upload {file_path.name} to dump channel after {max_retries} attempts.")

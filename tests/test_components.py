@@ -913,8 +913,8 @@ class TestComponents(unittest.TestCase):
         from pathlib import Path
         import inspect
 
-        # 1. Verify DC5 upload semaphore concurrency limit is set to 2
-        self.assertEqual(_UPLOAD_SEMAPHORE._value, 2)
+        # 1. Verify DC5 upload semaphore concurrency limit is set to 4
+        self.assertEqual(_UPLOAD_SEMAPHORE._value, 4)
 
         # 2. Verify curl_cffi direct download fallback exists and is an async function
         self.assertTrue(inspect.iscoroutinefunction(_download_direct_via_curl_cffi))

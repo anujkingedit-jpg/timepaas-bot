@@ -695,8 +695,8 @@ class QueueManager:
                             if batch.cancel_event.is_set():
                                 return
 
-                            # Stagger concurrent starts to prevent CDN 429 rate limit spikes
-                            stagger = 0.8 * (item_idx % ALBUM_CONCURRENT_DOWNLOADS)
+                            # Minimal micro-stagger (0.05s) just to prevent exact millisecond socket collisions
+                            stagger = 0.05 * (item_idx % ALBUM_CONCURRENT_DOWNLOADS)
                             if stagger > 0:
                                 await asyncio.sleep(stagger)
                                 if batch.cancel_event.is_set():

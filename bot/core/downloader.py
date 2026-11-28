@@ -150,9 +150,8 @@ async def _download_via_aria2(
     parsed = urlparse(url)
     referer = clean_headers.get("Referer", f"{parsed.scheme}://{parsed.netloc}/")
 
-    # Balanced multi-stream connections: 8 per server and 16 split chunks.
-    # Prevents CDN 403 Forbidden / connection aborts while maximizing throughput.
-    server_connections = min(8, max(4, connections // 2 if connections > 8 else connections))
+    # Multi-stream connections: 16 parallel split chunks for maximum throughput.
+    server_connections = min(16, max(8, connections))
     split_connections = min(16, max(8, connections))
 
     cmd = [
