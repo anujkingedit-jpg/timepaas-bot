@@ -621,7 +621,7 @@ async def _download_m3u8_via_curl_cffi(
     try:
         async with AsyncSession(impersonate="chrome120") as session:
             # 1. Fetch master playlist
-            r = await session.get(m3u8_url, headers=h, timeout=15)
+            r = await session.get(m3u8_url, headers=h, timeout=15, allow_redirects=True)
             if r.status_code != 200:
                 logger.debug(f"curl_cffi master playlist fetch returned status {r.status_code}")
                 return False
@@ -637,7 +637,7 @@ async def _download_m3u8_via_curl_cffi(
             is_master = "#EXT-X-STREAM-INF" in r.text or (sub_urls and not any(line.strip().startswith("#EXTINF") for line in lines))
             if is_master and sub_urls:
                 playlist_url = sub_urls[-1]
-                r = await session.get(playlist_url, headers=h, timeout=15)
+                r = await session.get(playlist_url, headers=h, timeout=15, allow_redirects=True)
                 if r.status_code != 200:
                     return False
                 lines = r.text.splitlines()
@@ -656,7 +656,7 @@ async def _download_m3u8_via_curl_cffi(
                         key_url = urljoin(playlist_url, key_match.group(1))
                         key_fn = f"key_{key_count}.key"
                         key_count += 1
-                        r_key = await session.get(key_url, headers=h, timeout=15)
+                        r_key = await session.get(key_url, headers=h, timeout=15, allow_redirects=True)
                         if r_key.status_code != 200:
                             return False
                         (tmp_dir / key_fn).write_bytes(r_key.content)
@@ -680,8 +680,8 @@ async def _download_m3u8_via_curl_cffi(
             local_m3u8 = tmp_dir / "local.m3u8"
             local_m3u8.write_text("\n".join(local_lines), encoding="utf-8")
 
-            # Accelerated parallel chunk downloader (24 concurrent streams)
-            sem = asyncio.Semaphore(24)
+            # Accelerated parallel chunk downloader (5 concurrent streams with exponential backoff on CDN rate limits)
+            sem = asyncio.Semaphore(5)
             downloaded_bytes = 0
 
             async def dl_segment(idx, seg_u, dest):
@@ -689,21 +689,29 @@ async def _download_m3u8_via_curl_cffi(
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError()
                 async with sem:
-                    for attempt in range(4):
+                    for attempt in range(6):
                         if cancel_event and cancel_event.is_set():
                             raise asyncio.CancelledError()
                         try:
-                            r_s = await session.get(seg_u, headers=h, timeout=20)
+                            r_s = await session.get(seg_u, headers=h, timeout=25, allow_redirects=True)
                             if r_s.status_code == 200 and len(r_s.content) > 0:
                                 dest.write_bytes(r_s.content)
                                 downloaded_bytes += len(r_s.content)
                                 if progress_callback:
                                     await progress_callback(downloaded_bytes, 0)
                                 return
+                            elif r_s.status_code in (429, 403, 500, 502, 503, 504, 520, 521, 522):
+                                logger.debug(
+                                    f"HLS segment {idx} HTTP {r_s.status_code}, backing off {1.5 * (attempt + 1):.1f}s (attempt {attempt+1}/6)..."
+                                )
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                            else:
+                                await asyncio.sleep(1.0)
                         except asyncio.CancelledError:
                             raise
-                        except Exception:
-                            await asyncio.sleep(1)
+                        except Exception as e:
+                            logger.debug(f"HLS segment {idx} network error on attempt {attempt+1}: {e}")
+                            await asyncio.sleep(1.5)
                     raise RuntimeError(f"Failed to download segment {idx}")
 
             tasks = [dl_segment(idx, u, dest) for idx, u, dest in segments]
@@ -726,6 +734,7 @@ async def _download_m3u8_via_curl_cffi(
             ]
             proc = await asyncio.create_subprocess_exec(
                 *remux_cmd,
+                cwd=str(tmp_dir),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -806,13 +815,18 @@ async def download_m3u8_stream(
 
     # For CDNs known to enforce browser TLS fingerprints (e.g. *.tnmr.org / Lulu CDN, streambucket, mystor),
     # use curl_cffi with Chrome impersonation directly to bypass 403 blocking without delay.
-    if any(cdn in m3u8_url for cdn in ("tnmr.org", "streambucket", "mystor")):
+    if any(cdn in m3u8_url for cdn in ("tnmr.org", "streambucket", "mystor", "lplaygo", "lulustream", "cdn1.site", "pondr.org", "luluvdo", "luluvideo")):
         logger.info(f"Target HLS stream uses Cloudflare TLS fingerprinting ({m3u8_url[:50]}...). Using curl_cffi downloader directly.")
         curl_success = await _download_m3u8_via_curl_cffi(
             m3u8_url, target_path, clean_headers, progress_callback, cancel_event
         )
         if curl_success and target_path.exists() and target_path.stat().st_size > 0:
             logger.info(f"HLS stream successfully downloaded via direct curl_cffi: {target_path.name}")
+            return target_path
+        logger.info("Direct curl_cffi HLS download failed; attempting yt-dlp fallback...")
+        fallback_success = await _download_m3u8_via_ytdlp(m3u8_url, target_path, clean_headers)
+        if fallback_success and target_path.exists() and target_path.stat().st_size > 0:
+            logger.info(f"HLS stream successfully downloaded via yt-dlp fallback: {target_path.name}")
             return target_path
 
     extra_hls_opts = ["-protocol_whitelist", "file,http,https,tcp,tls,crypto,data"]
