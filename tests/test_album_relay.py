@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 # Ensure an active event loop exists for Pyrogram sync wrappers on Python 3.12+ / 3.14+
 try:
@@ -139,6 +140,36 @@ class TestAlbumRelay(unittest.TestCase):
         # Cleanup
         queue_manager._active_chat_batches.pop(9999, None)
         self.assertIsNone(queue_manager._active_chat_batches.get(9999))
+
+    def test_wait_for_active_chat_batch_skips_when_under_ten(self):
+        """Verify album batches with <= 10 items never block other tasks."""
+        batch = queue_manager.register_batch("batch_under10", chat_id=8888, user_id=123, total_count=8, is_album=True)
+        queue_manager._active_chat_batches[8888] = "batch_under10"
+        batch.is_delivering = True
+
+        start_t = time.time()
+        asyncio.run(queue_manager._wait_for_active_chat_batch(8888, current_batch_id="other_batch"))
+        elapsed = time.time() - start_t
+        self.assertLess(elapsed, 0.5, "Batches <= 10 items must not cause any wait delay")
+
+        # Cleanup
+        queue_manager._active_chat_batches.pop(8888, None)
+        queue_manager.batches.pop("batch_under10", None)
+
+    def test_wait_for_active_chat_batch_skips_during_download(self):
+        """Verify multi-chunk albums (>10 items) do not block other tasks while downloading."""
+        batch = queue_manager.register_batch("batch_over10", chat_id=7777, user_id=123, total_count=15, is_album=True)
+        queue_manager._active_chat_batches[7777] = "batch_over10"
+        batch.is_delivering = False  # Still downloading, not delivering chunks
+
+        start_t = time.time()
+        asyncio.run(queue_manager._wait_for_active_chat_batch(7777, current_batch_id="single_task_batch"))
+        elapsed = time.time() - start_t
+        self.assertLess(elapsed, 0.5, "Multi-chunk batches must not block tasks while downloading")
+
+        # Cleanup
+        queue_manager._active_chat_batches.pop(7777, None)
+        queue_manager.batches.pop("batch_over10", None)
 
 
 if __name__ == "__main__":

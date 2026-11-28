@@ -317,6 +317,11 @@ async def resolve_streamtape(url: str) -> dict:
                 async with session.get(api_ticket_url) as resp:
                     if resp.status == 200:
                         data = await resp.json()
+                        # Fail-fast if file is deleted / not found according to official API
+                        if data.get("status") in (404, "404") or any(w in str(data.get("msg", "")).lower() for w in ("not found", "deleted", "invalid file")):
+                            logger.warning(f"Streamtape file {file_id} not found / deleted via API: {data.get('msg')}")
+                            return None
+
                         result = data.get("result") or {}
                         ticket = result.get("ticket")
                         wait_time = int(result.get("wait_time", 5))
@@ -883,6 +888,11 @@ async def resolve_streamfiles(url: str) -> dict:
     file_id = raw_id.rsplit(".", 1)[0] if "." in raw_id else raw_id
     if file_id.startswith("embed-"):
         file_id = file_id[6:]
+
+    # Fast validation: StreamFiles IDs are at least 8 alphanumeric characters
+    if not file_id or len(file_id) < 6:
+        logger.warning(f"Invalid StreamFiles file code in URL: {url}")
+        return None
 
     # Fast API check for Streamfiles if API key is configured
     if file_id and STREAMFILE_KEY:

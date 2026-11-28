@@ -251,7 +251,7 @@ async def update_album_pipeline_dashboard(
     async with _get_msg_lock(chat_id, message_id):
         now = time.time()
         last_time = _LAST_UPDATE_TIMES.get(msg_key, 0)
-        min_interval = 1.0 if force else PROGRESS_UPDATE_INTERVAL
+        min_interval = 2.0 if force else PROGRESS_UPDATE_INTERVAL
 
         if now - last_time < min_interval:
             return
@@ -260,124 +260,124 @@ async def update_album_pipeline_dashboard(
         free_gb = get_free_disk_gb()
 
         # Upload section
-    if current_up:
-        alb_num = current_up.get("album_num", 1)
-        alb_cnt = current_up.get("count", 1)
-        alb_status = current_up.get("status", "Uploading media...")
-        cb = current_up.get("current", 0)
-        tb = current_up.get("total", 0)
-        if tb > 0 and cb > 0:
-            fn = current_up.get("file_name", "Media")
-            if len(fn) > 28:
-                fn = fn[:25] + "..."
-            safe_fn = html.escape(fn)
-            sp = current_up.get("speed_str", "N/A")
-            bar = generate_bar(cb, tb, length=8)
-            pct = (cb / tb * 100.0)
-            up_text = (
-                f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} • <code>{safe_fn}</code>\n"
-                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {format_size(tb)}) • ⚡ {sp}"
-            )
-        else:
-            up_text = f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} ({alb_cnt} videos) • <i>{alb_status}</i>"
-    else:
-        if uploaded_albums >= total_albums and total_albums > 0:
-            up_text = "📤 <b>Uploading:</b> ✅ <i>All albums uploaded!</i>"
-        else:
-            up_text = "📤 <b>Uploading:</b> <i>Waiting for downloads...</i>"
-
-    # Download section
-    if current_dl:
-        if isinstance(current_dl, dict) and "active_list" in current_dl:
-            active_list = current_dl["active_list"]
-            pack_tot = current_dl.get("chunk_total", len(active_list))
-            completed_in_pack = current_dl.get("completed_in_pack", 0)
-            lines = [f"📥 <b>Downloading:</b> Pack [{completed_in_pack}/{pack_tot}]"]
-            if active_list:
-                for dl_item in active_list[:4]:
-                    fn = dl_item.get("file_name", "Media")
-                    if len(fn) > 28:
-                        fn = fn[:25] + "..."
-                    safe_fn = html.escape(fn)
-                    cb = dl_item.get("current", 0)
-                    tb = dl_item.get("total", 0)
-                    sp = dl_item.get("speed_str", "N/A")
-                    eta = dl_item.get("eta_str", "00:00")
-                    bar = generate_bar(cb, tb, length=8)
-                    pct = (cb / tb * 100.0) if tb > 0 else 0.0
-                    tot_s = format_size(tb) if tb > 0 else "..."
-                    if tb > 0:
-                        lines.append(
-                            f"• <code>{safe_fn}</code>\n"
-                            f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {tot_s}) • ⚡ {sp}"
-                        )
-                    else:
-                        lines.append(f"• <code>{safe_fn}</code> — <i>{sp}</i>")
+        if current_up:
+            alb_num = current_up.get("album_num", 1)
+            alb_cnt = current_up.get("count", 1)
+            alb_status = current_up.get("status", "Uploading media...")
+            cb = current_up.get("current", 0)
+            tb = current_up.get("total", 0)
+            if tb > 0 and cb > 0:
+                fn = current_up.get("file_name", "Media")
+                if len(fn) > 28:
+                    fn = fn[:25] + "..."
+                safe_fn = html.escape(fn)
+                sp = current_up.get("speed_str", "N/A")
+                bar = generate_bar(cb, tb, length=8)
+                pct = (cb / tb * 100.0)
+                up_text = (
+                    f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} • <code>{safe_fn}</code>\n"
+                    f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {format_size(tb)}) • ⚡ {sp}"
+                )
             else:
-                lines.append("• <i>Finalizing pack...</i>")
-            dl_text = "\n".join(lines)
+                up_text = f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} ({alb_cnt} videos) • <i>{alb_status}</i>"
         else:
-            file_name = current_dl.get("file_name", "Media")
-            if len(file_name) > 30:
-                file_name = file_name[:27] + "..."
-            safe_name = html.escape(file_name)
-            curr_b = current_dl.get("current", 0)
-            tot_b = current_dl.get("total", 0)
-            speed = current_dl.get("speed_str", "N/A")
-            eta = current_dl.get("eta_str", "N/A")
-            bar = generate_bar(curr_b, tot_b, length=8)
-            pct = (curr_b / tot_b * 100.0) if tot_b > 0 else 0.0
-            dl_text = (
-                f"📥 <b>Downloading:</b> <code>{safe_name}</code>\n"
-                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(curr_b)} / {format_size(tot_b)}) • ⚡ {speed} • ⏱ {eta}"
-            )
-    else:
-        if completed_files >= total_files and total_files > 0:
-            dl_text = "📥 <b>Downloading:</b> ✅ <i>All completed!</i>"
+            if uploaded_albums >= total_albums and total_albums > 0:
+                up_text = "📤 <b>Uploading:</b> ✅ <i>All albums uploaded!</i>"
+            else:
+                up_text = "📤 <b>Uploading:</b> <i>Waiting for downloads...</i>"
+
+        # Download section
+        if current_dl:
+            if isinstance(current_dl, dict) and "active_list" in current_dl:
+                active_list = current_dl["active_list"]
+                pack_tot = current_dl.get("chunk_total", len(active_list))
+                completed_in_pack = current_dl.get("completed_in_pack", 0)
+                lines = [f"📥 <b>Downloading:</b> Pack [{completed_in_pack}/{pack_tot}]"]
+                if active_list:
+                    for dl_item in active_list[:4]:
+                        fn = dl_item.get("file_name", "Media")
+                        if len(fn) > 28:
+                            fn = fn[:25] + "..."
+                        safe_fn = html.escape(fn)
+                        cb = dl_item.get("current", 0)
+                        tb = dl_item.get("total", 0)
+                        sp = dl_item.get("speed_str", "N/A")
+                        eta = dl_item.get("eta_str", "00:00")
+                        bar = generate_bar(cb, tb, length=8)
+                        pct = (cb / tb * 100.0) if tb > 0 else 0.0
+                        tot_s = format_size(tb) if tb > 0 else "..."
+                        if tb > 0:
+                            lines.append(
+                                f"• <code>{safe_fn}</code>\n"
+                                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {tot_s}) • ⚡ {sp}"
+                            )
+                        else:
+                            lines.append(f"• <code>{safe_fn}</code> — <i>{sp}</i>")
+                else:
+                    lines.append("• <i>Finalizing pack...</i>")
+                dl_text = "\n".join(lines)
+            else:
+                file_name = current_dl.get("file_name", "Media")
+                if len(file_name) > 30:
+                    file_name = file_name[:27] + "..."
+                safe_name = html.escape(file_name)
+                curr_b = current_dl.get("current", 0)
+                tot_b = current_dl.get("total", 0)
+                speed = current_dl.get("speed_str", "N/A")
+                eta = current_dl.get("eta_str", "N/A")
+                bar = generate_bar(curr_b, tot_b, length=8)
+                pct = (curr_b / tot_b * 100.0) if tot_b > 0 else 0.0
+                dl_text = (
+                    f"📥 <b>Downloading:</b> <code>{safe_name}</code>\n"
+                    f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(curr_b)} / {format_size(tot_b)}) • ⚡ {speed} • ⏱ {eta}"
+                )
         else:
-            dl_text = "📥 <b>Downloading:</b> <i>Preparing next pack...</i>"
+            if completed_files >= total_files and total_files > 0:
+                dl_text = "📥 <b>Downloading:</b> ✅ <i>All completed!</i>"
+            else:
+                dl_text = "📥 <b>Downloading:</b> <i>Preparing next pack...</i>"
 
-    overall_pct = (completed_files / total_files * 100.0) if total_files > 0 else 0.0
-    overall_bar = generate_bar(completed_files, total_files, length=10)
+        overall_pct = (completed_files / total_files * 100.0) if total_files > 0 else 0.0
+        overall_bar = generate_bar(completed_files, total_files, length=10)
 
-    text = (
-        f"<blockquote>"
-        f"🎬 <b>ALBUM PIPELINE</b> • <b>{completed_files}/{total_files} Done</b> ({overall_pct:.0f}%)\n"
-        f"📊 <code>{overall_bar}</code>\n\n"
-        f"{dl_text}\n\n"
-        f"{up_text}\n\n"
-        f"🎞 <b>Albums:</b> {uploaded_albums}/{total_albums} • 💾 <b>Disk:</b> {free_gb:.1f} GB Free"
-        f"</blockquote>"
-    )
+        text = (
+            f"<blockquote>"
+            f"🎬 <b>ALBUM PIPELINE</b> • <b>{completed_files}/{total_files} Done</b> ({overall_pct:.0f}%)\n"
+            f"📊 <code>{overall_bar}</code>\n\n"
+            f"{dl_text}\n\n"
+            f"{up_text}\n\n"
+            f"🎞 <b>Albums:</b> {uploaded_albums}/{total_albums} • 💾 <b>Disk:</b> {free_gb:.1f} GB Free"
+            f"</blockquote>"
+        )
 
-    alb_buttons = [
-        [
-            InlineKeyboardButton(f"📊 {overall_pct:.0f}%", callback_data=f"hud:batch_prog:{batch_id}"),
-            InlineKeyboardButton(f"💾 {free_gb:.1f} GB Free", callback_data=f"hud:batch_disk:{batch_id}"),
-            InlineKeyboardButton(f"🎞 {uploaded_albums}/{total_albums}", callback_data=f"hud:batch_albs:{batch_id}")
-        ],
-        [InlineKeyboardButton("🛑 Cancel Entire Album", callback_data=f"cancel_batch:{batch_id}")]
-    ]
-    reply_markup = InlineKeyboardMarkup(alb_buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
+        alb_buttons = [
+            [
+                InlineKeyboardButton(f"📊 {overall_pct:.0f}%", callback_data=f"hud:batch_prog:{batch_id}"),
+                InlineKeyboardButton(f"💾 {free_gb:.1f} GB Free", callback_data=f"hud:batch_disk:{batch_id}"),
+                InlineKeyboardButton(f"🎞 {uploaded_albums}/{total_albums}", callback_data=f"hud:batch_albs:{batch_id}")
+            ],
+            [InlineKeyboardButton("🛑 Cancel Entire Album", callback_data=f"cancel_batch:{batch_id}")]
+        ]
+        reply_markup = InlineKeyboardMarkup(alb_buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-    for attempt in range(3):
-        try:
-            edit_kwargs = dict(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=text,
-                reply_markup=reply_markup
-            )
-            if HTML_PARSE_MODE:
-                edit_kwargs["parse_mode"] = HTML_PARSE_MODE
-            await client.edit_message_text(**edit_kwargs)
-            break
-        except MessageNotModified:
-            break
-        except FloodWait as e:
-            logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {e.value}s")
-            _LAST_UPDATE_TIMES[msg_key] = time.time() + e.value + 1
-            await asyncio.sleep(e.value + 1)
-        except Exception as e:
-            logger.debug(f"Failed to edit album dashboard for {batch_id}: {e}")
-            break
+        for attempt in range(3):
+            try:
+                edit_kwargs = dict(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_markup=reply_markup
+                )
+                if HTML_PARSE_MODE:
+                    edit_kwargs["parse_mode"] = HTML_PARSE_MODE
+                await client.edit_message_text(**edit_kwargs)
+                break
+            except MessageNotModified:
+                break
+            except FloodWait as e:
+                logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {e.value}s")
+                _LAST_UPDATE_TIMES[msg_key] = time.time() + e.value + 1
+                await asyncio.sleep(e.value + 1)
+            except Exception as e:
+                logger.debug(f"Failed to edit album dashboard for {batch_id}: {e}")
+                break

@@ -245,6 +245,8 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
         )
 
         await queue_manager.enqueue_task(task)
+        if len(clean_urls) > 1:
+            await asyncio.sleep(0.35)
 
     try:
         await ack_msg.delete()

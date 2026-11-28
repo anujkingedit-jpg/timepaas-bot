@@ -68,6 +68,7 @@ class BatchInfo:
     user_id: int
     total_count: int
     is_album: bool = False
+    is_delivering: bool = False
     task_ids: list[str] = field(default_factory=list)
     done_count: int = 0
     failed_count: int = 0
@@ -109,15 +110,31 @@ class QueueManager:
         self._workers: list[asyncio.Task] = []
 
     async def _wait_for_active_chat_batch(self, chat_id: int, current_batch_id: str = None, cancel_event: asyncio.Event = None):
-        """Delays delivery of single tasks if an album batch is currently releasing in this chat to prevent interleaving."""
-        active_batch = self._active_chat_batches.get(chat_id)
-        if active_batch and active_batch != current_batch_id:
-            logger.info(f"Chat {chat_id} has active album batch {active_batch}. Delaying delivery to prevent interleaving.")
-            wait_start = time.time()
-            while self._active_chat_batches.get(chat_id) == active_batch:
-                if (cancel_event and cancel_event.is_set()) or (time.time() - wait_start > 300.0):
-                    break
-                await asyncio.sleep(2.0)
+        """
+        Delays delivery of single tasks if an album batch with >10 items is currently releasing chunks
+        in this chat to prevent chunk interleaving. If an album has <=10 items, it delivers as a single
+        atomic media group so no delay is ever applied.
+        """
+        active_batch_id = self._active_chat_batches.get(chat_id)
+        if not active_batch_id or active_batch_id == current_batch_id:
+            return
+
+        active_batch = self.batches.get(active_batch_id)
+        # If album has <= 10 items, it delivers as a single atomic media group - zero interleaving possible
+        if active_batch and active_batch.total_count <= 10:
+            return
+
+        # While album is merely downloading, do not block single tasks from delivering
+        if active_batch and not getattr(active_batch, "is_delivering", False):
+            return
+
+        logger.info(f"Chat {chat_id} has multi-chunk album batch {active_batch_id} currently delivering. Delaying delivery briefly to prevent interleaving.")
+        wait_start = time.time()
+        while self._active_chat_batches.get(chat_id) == active_batch_id and active_batch and getattr(active_batch, "is_delivering", False):
+            # Short buffer: max 12 seconds instead of 300s
+            if (cancel_event and cancel_event.is_set()) or (time.time() - wait_start > 12.0):
+                break
+            await asyncio.sleep(1.5)
 
     def get_user_active_count(self, user_id: int) -> int:
         return self._user_task_counts.get(user_id, 0)
@@ -613,10 +630,11 @@ class QueueManager:
         # Option B: Check if high-speed Dump Channel relay is configured
         dump_channel = await get_dump_channel()
 
-        # Track user task load and chat-level active batch reservation
+        # Track user task load
         curr_load = self._user_task_counts.get(batch.user_id, 0)
         self._user_task_counts[batch.user_id] = curr_load + total_files
-        self._active_chat_batches[batch.chat_id] = batch.batch_id
+        # Note: Do not reserve chat during download phase. Multi-chunk (>10 links) albums only reserve
+        # briefly during chunk delivery so downloads never block single tasks or other batches.
 
         completed_files = 0
         uploaded_albums = 0
@@ -891,6 +909,11 @@ class QueueManager:
                 if chunk_ready_items:
                     async def run_chunk_upload(items, alb_idx, c_dir):
                         nonlocal current_up_info, uploaded_albums
+                        # For multi-chunk albums (>10 links), briefly mark delivery in progress so single tasks wait a moment
+                        if total_files > 10:
+                            self._active_chat_batches[batch.chat_id] = batch.batch_id
+                            batch.is_delivering = True
+
                         current_up_info = {
                             "album_num": alb_idx + 1,
                             "count": len(items),
@@ -923,6 +946,8 @@ class QueueManager:
                         except Exception as ex:
                             logger.error(f"Error uploading video album {alb_idx + 1}: {ex}")
                         finally:
+                            if total_files > 10:
+                                batch.is_delivering = False
                             current_up_info = None
                             remove_path(c_dir)
                             await refresh_dashboard(force=True)
@@ -942,9 +967,10 @@ class QueueManager:
                     prev_chunk_dir = None
 
         finally:
-            # Release chat-level active batch reservation
+            # Release chat-level active batch reservation and reset delivery status
             if self._active_chat_batches.get(batch.chat_id) == batch.batch_id:
                 self._active_chat_batches.pop(batch.chat_id, None)
+            batch.is_delivering = False
 
             # Decrement user task load
             curr_load = self._user_task_counts.get(batch.user_id, 0)
