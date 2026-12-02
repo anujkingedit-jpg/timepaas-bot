@@ -30,6 +30,8 @@ from bot.database import (
     set_dump_channel
 )
 from bot.core.queue_manager import queue_manager
+from bot.core.aria2_manager import aria2_manager
+from bot.core.progress import render_global_status_text
 
 logger = logging.getLogger(__name__)
 
@@ -92,39 +94,9 @@ async def status_handler(client: Client, message: Message):
         return
 
     active_tasks = [t for t in queue_manager.tasks.values() if t.status not in ("Done", "Failed", "Cancelled")]
-
-    sys_info = ""
-    try:
-        import psutil
-        cpu = psutil.cpu_percent(interval=None)
-        mem = psutil.virtual_memory().percent
-        disk = psutil.disk_usage(".").percent
-        sys_info = f"\n\n⚙️ <b>Server:</b> CPU <code>{cpu}%</code> | RAM <code>{mem}%</code> | Disk <code>{disk}%</code>"
-    except Exception:
-        pass
-
-    if not active_tasks:
-        await message.reply_text(
-            "<blockquote>"
-            "📭 <b>NO ACTIVE TASKS</b>\n"
-            "All queues are clear. Send links to start downloading!"
-            f"{sys_info}"
-            "</blockquote>"
-        )
-        return
-
-    items = []
-    for idx, t in enumerate(active_tasks[:10], 1):
-        items.append(f"• <b>[{idx:02d}]</b> <code>{t.id[:8]}</code> — <i>{t.status}</i>\n  <code>{t.url[:40]}...</code>")
-
-    text = (
-        f"<blockquote>"
-        f"📊 <b>ACTIVE QUEUE ({len(active_tasks)} Tasks)</b>\n\n"
-        + "\n\n".join(items)
-        + f"{sys_info}"
-        f"</blockquote>"
-    )
-    await message.reply_text(text)
+    aria2_speed = await aria2_manager.get_global_speed()
+    text, markup = render_global_status_text(active_tasks, aria2_speed_bps=aria2_speed, page=0)
+    await message.reply_text(text, reply_markup=markup)
 
 
 @Client.on_message(filters.command("cancelall") & filters.private)

@@ -7,8 +7,14 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 import aiohttp
 import aiofiles
-from bot.config import DEFAULT_USER_AGENT, ARIA2_CONNECTIONS
+from bot.config import DEFAULT_USER_AGENT, ARIA2_CONNECTIONS, COOKIES_FILE
 from bot.core.cleaner import check_free_disk_space
+from bot.core.aria2_manager import aria2_manager
+
+try:
+    from natsort import natsorted
+except ImportError:
+    natsorted = sorted
 
 logger = logging.getLogger(__name__)
 
@@ -375,8 +381,25 @@ async def download_direct_stream(
         parsed_u = urlparse(url)
         req_headers["Referer"] = f"{parsed_u.scheme}://{parsed_u.netloc}/"
 
-    # 1. Accelerated parallel download via aria2c (configurable N parallel streams)
+    # 1. Accelerated parallel download via persistent aria2c RPC daemon (or subprocess fallback)
     if shutil.which("aria2c"):
+        try:
+            rpc_success = await aria2_manager.download_via_rpc(
+                url=url,
+                target_path=target_path,
+                headers=clean_headers,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                connections=ARIA2_CONNECTIONS
+            )
+            if rpc_success:
+                _validate_downloaded_file(target_path)
+                return target_path
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug(f"aria2c RPC attempt failed: {e}")
+
         try:
             success = await _download_via_aria2(
                 url=url,
@@ -973,3 +996,177 @@ async def download_m3u8_stream(
         raise
 
     return target_path
+
+
+async def download_ytdlp_media(
+    url: str,
+    target_path: Path,
+    headers: dict = None,
+    progress_callback=None,
+    cancel_event: asyncio.Event = None,
+) -> Path:
+    """
+    Auto-highest-quality yt-dlp downloader for adaptive DASH video+audio streams (YouTube, Reddit, etc.).
+    Automatically merges separate bestvideo+bestaudio into a faststart .mp4 via FFmpeg without
+    prompting for quality selection.
+    """
+    if not check_free_disk_space():
+        raise RuntimeError("Insufficient disk space on host machine.")
+
+    target_path = target_path.with_suffix(".mp4")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    out_stem = str(target_path.with_suffix(""))
+    clean_headers = sanitize_headers(headers)
+    loop = asyncio.get_running_loop()
+
+    def _sync_dl():
+        import time
+        import yt_dlp
+
+        impersonate_opt = None
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            impersonate_opt = ImpersonateTarget.from_str("chrome")
+        except Exception:
+            impersonate_opt = "chrome"
+
+        last_progress_time = 0.0
+
+        def _p_hook(d):
+            nonlocal last_progress_time
+            if cancel_event and cancel_event.is_set():
+                raise Exception("Download cancelled by user.")
+            if progress_callback and d.get("status") == "downloading":
+                now = time.time()
+                if now - last_progress_time >= 2.0:
+                    last_progress_time = now
+                    dl_bytes = d.get("downloaded_bytes", 0) or 0
+                    tot_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    if dl_bytes > 0:
+                        try:
+                            asyncio.run_coroutine_threadsafe(
+                                progress_callback(dl_bytes, tot_bytes),
+                                loop
+                            )
+                        except Exception:
+                            pass
+
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "outtmpl": f"{out_stem}.%(ext)s",
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "merge_output_format": "mp4",
+            "nocheckcertificate": True,
+            "geo_bypass": True,
+            "http_headers": clean_headers or {"User-Agent": DEFAULT_USER_AGENT},
+            "concurrent_fragment_downloads": 4,
+            "retries": 10,
+            "fragment_retries": 10,
+            "buffersize": 1024 * 1024,
+            "impersonate": impersonate_opt,
+            "extractor_args": {
+                "youtube": {"player_client": ["android", "web"]}
+            },
+            "postprocessor_args": {
+                "Merger": ["-movflags", "+faststart"]
+            },
+            "progress_hooks": [_p_hook],
+        }
+        if COOKIES_FILE:
+            ydl_opts["cookiefile"] = COOKIES_FILE
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+    await asyncio.to_thread(_sync_dl)
+
+    if target_path.exists() and target_path.stat().st_size > 0:
+        _validate_downloaded_file(target_path)
+        return target_path
+
+    # Locate output file if yt-dlp chose an alternate container extension
+    for candidate in natsorted(target_path.parent.glob(f"{target_path.stem}.*"), key=lambda p: p.name):
+        if candidate.is_file() and candidate.stat().st_size > 0 and candidate.suffix.lower() not in (".part", ".ytdl"):
+            _validate_downloaded_file(candidate)
+            return candidate
+
+    raise RuntimeError("yt-dlp finished without producing a valid output media file.")
+
+
+async def download_gallery_dl(
+    url: str,
+    target_dir: Path,
+    progress_callback=None,
+    cancel_event: asyncio.Event = None,
+) -> dict:
+    """
+    Downloads multi-image/video galleries using gallery-dl (Imgur, Reddit galleries, Pixiv, X, etc.).
+    Returns dict with keys: success, videos, images, others, directory.
+    """
+    if not check_free_disk_space():
+        raise RuntimeError("Insufficient disk space on host machine.")
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+
+    VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts"}
+    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+    def _sync_gdl():
+        import gallery_dl.config as gdl_config
+        from gallery_dl.job import DownloadJob
+
+        gdl_config.clear()
+        gdl_config.set(("extractor",), "base-directory", str(target_dir))
+        gdl_config.set(("extractor",), "directory", [""])
+        gdl_config.set(("extractor",), "filename", "{num:>03}_{filename}.{extension}")
+        if COOKIES_FILE:
+            gdl_config.set(("extractor",), "cookies", COOKIES_FILE)
+
+        job = DownloadJob(url)
+        job.run()
+
+    async def _poll_progress():
+        while True:
+            if cancel_event and cancel_event.is_set():
+                return
+            await asyncio.sleep(2.0)
+            if progress_callback:
+                total_sz = sum(p.stat().st_size for p in target_dir.rglob("*") if p.is_file())
+                if total_sz > 0:
+                    try:
+                        await progress_callback(total_sz, 0)
+                    except Exception:
+                        pass
+
+    poller = asyncio.create_task(_poll_progress())
+    try:
+        await asyncio.to_thread(_sync_gdl)
+    finally:
+        poller.cancel()
+        try:
+            await poller
+        except asyncio.CancelledError:
+            pass
+
+    if cancel_event and cancel_event.is_set():
+        raise asyncio.CancelledError("Gallery download cancelled by user.")
+
+    videos, images, others = [], [], []
+    for p in natsorted((f for f in target_dir.rglob("*") if f.is_file() and f.stat().st_size > 0), key=lambda x: x.name):
+        ext = p.suffix.lower()
+        if ext in VIDEO_EXTS:
+            videos.append(p)
+        elif ext in IMAGE_EXTS:
+            images.append(p)
+        else:
+            others.append(p)
+
+    return {
+        "success": bool(videos or images or others),
+        "videos": videos,
+        "images": images,
+        "others": others,
+        "directory": target_dir,
+    }

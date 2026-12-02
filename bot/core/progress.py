@@ -5,12 +5,19 @@ import logging
 try:
     from pyrogram import enums
     from pyrogram.errors import FloodWait, MessageNotModified
+    try:
+        from pyrogram.errors import FloodPremiumWait
+    except ImportError:
+        class FloodPremiumWait(FloodWait):
+            pass
     from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
     HTML_PARSE_MODE = enums.ParseMode.HTML
 except ImportError:
     HTML_PARSE_MODE = None
     class FloodWait(Exception):
         value = 0
+    class FloodPremiumWait(FloodWait):
+        pass
     class MessageNotModified(Exception):
         pass
     class InlineKeyboardButton:
@@ -218,10 +225,11 @@ async def update_status_message(
                 break
             except MessageNotModified:
                 break
-            except FloodWait as e:
-                logger.warning(f"FloodWait received for msg {message_id}: sleeping for {e.value}s")
-                _LAST_UPDATE_TIMES[msg_key] = time.time() + e.value + 1
-                await asyncio.sleep(e.value + 1)
+            except (FloodWait, FloodPremiumWait) as e:
+                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
+                logger.warning(f"FloodWait received for msg {message_id}: sleeping for {wait_s}s")
+                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
+                await asyncio.sleep(wait_s)
             except Exception as e:
                 logger.debug(f"Failed to edit status message for {task_id}: {e}")
                 break
@@ -374,10 +382,107 @@ async def update_album_pipeline_dashboard(
                 break
             except MessageNotModified:
                 break
-            except FloodWait as e:
-                logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {e.value}s")
-                _LAST_UPDATE_TIMES[msg_key] = time.time() + e.value + 1
-                await asyncio.sleep(e.value + 1)
+            except (FloodWait, FloodPremiumWait) as e:
+                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
+                logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {wait_s}s")
+                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
+                await asyncio.sleep(wait_s)
             except Exception as e:
                 logger.debug(f"Failed to edit album dashboard for {batch_id}: {e}")
                 break
+
+
+def render_global_status_text(
+    active_tasks: list,
+    aria2_speed_bps: int = 0,
+    page: int = 0,
+    per_page: int = 6
+) -> tuple[str, object]:
+    """
+    Renders a paginated MLTB-style global /status dashboard card with per-task progress bars,
+    global Aria2 RPC throughput, and CPU/RAM/Disk telemetry.
+    Returns (html_text, InlineKeyboardMarkup_or_None).
+    """
+    sys_info = ""
+    try:
+        import psutil
+        from bot.core.cleaner import get_free_disk_gb
+        cpu = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory().percent
+        free_gb = get_free_disk_gb()
+        rpc_sp = f" | ⚡ RPC: <code>{format_size(aria2_speed_bps)}/s</code>" if aria2_speed_bps > 0 else ""
+        sys_info = (
+            f"\n\n⚙️ <b>CPU:</b> <code>{cpu}%</code> | <b>RAM:</b> <code>{mem}%</code> | "
+            f"<b>Free:</b> <code>{free_gb:.1f} GB</code>{rpc_sp}"
+        )
+    except Exception:
+        pass
+
+    if not active_tasks:
+        text = (
+            "<blockquote>"
+            "📭 <b>NO ACTIVE TASKS</b>\n"
+            "All queues are clear. Send links to start downloading!"
+            f"{sys_info}"
+            "</blockquote>"
+        )
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh", callback_data="status:refresh:0")]
+        ]) if InlineKeyboardMarkup and InlineKeyboardButton else None
+        return text, markup
+
+    total_tasks = len(active_tasks)
+    total_pages = max(1, (total_tasks + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start_idx = page * per_page
+    slice_tasks = active_tasks[start_idx:start_idx + per_page]
+
+    items = []
+    for idx, t in enumerate(slice_tasks, start_idx + 1):
+        fn = getattr(t, "file_name", "") or t.url.split("/")[-1][:30] or t.id[:8]
+        if len(fn) > 30:
+            fn = fn[:27] + "..."
+        safe_fn = html.escape(fn)
+        curr = getattr(t, "current_bytes", 0) or 0
+        tot = getattr(t, "total_bytes", 0) or 0
+        sp = getattr(t, "speed_bps", 0) or 0
+
+        if tot > 0 and curr > 0:
+            bar = generate_bar(curr, tot, length=8)
+            sp_s = f"{format_size(int(sp))}/s" if sp > 0 else "N/A"
+            items.append(
+                f"<b>[{idx:02d}]</b> <code>{safe_fn}</code> • <i>{t.status}</i>\n"
+                f"  └ <code>{bar}</code> ({format_size(curr)}/{format_size(tot)}) • ⚡ {sp_s}"
+            )
+        elif curr > 0:
+            sp_s = f"{format_size(int(sp))}/s" if sp > 0 else "N/A"
+            items.append(
+                f"<b>[{idx:02d}]</b> <code>{safe_fn}</code> • <i>{t.status}</i>\n"
+                f"  └ 💾 {format_size(curr)} • ⚡ {sp_s}"
+            )
+        else:
+            items.append(f"<b>[{idx:02d}]</b> <code>{t.id[:8]}</code> — <i>{t.status}</i>\n  <code>{html.escape(t.url[:40])}</code>")
+
+    page_badge = f" (Page {page + 1}/{total_pages})" if total_pages > 1 else ""
+    text = (
+        f"<blockquote>"
+        f"📊 <b>ACTIVE QUEUE ({total_tasks} Tasks){page_badge}</b>\n\n"
+        + "\n\n".join(items)
+        + f"{sys_info}"
+        f"</blockquote>"
+    )
+
+    buttons = []
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"status:page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"status:refresh:{page}"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"status:page:{page + 1}"))
+        buttons.append(nav_row)
+    else:
+        buttons.append([InlineKeyboardButton("🔄 Refresh", callback_data=f"status:refresh:{page}")])
+
+    markup = InlineKeyboardMarkup(buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
+    return text, markup

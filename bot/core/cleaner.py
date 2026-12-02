@@ -1,8 +1,14 @@
 import os
 import shutil
+import asyncio
 import logging
 from pathlib import Path
 from bot.config import DOWNLOAD_DIR, TEMP_DIR, EXTRACT_DIR, MIN_FREE_DISK_GB
+
+try:
+    import aioshutil
+except ImportError:
+    aioshutil = None
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +43,7 @@ def check_free_disk_space(required_gb: float = MIN_FREE_DISK_GB) -> bool:
 
 
 def remove_path(path: Path):
-    """Safely removes a file or directory tree."""
+    """Safely removes a file or directory tree synchronously."""
     if not path:
         return
     try:
@@ -48,3 +54,20 @@ def remove_path(path: Path):
             shutil.rmtree(p, ignore_errors=True)
     except Exception as e:
         logger.warning(f"Failed to remove {path}: {e}")
+
+
+async def async_remove_path(path: Path):
+    """Non-blocking async removal of files or large directories using aioshutil."""
+    if not path:
+        return
+    try:
+        p = Path(path)
+        if p.is_file() or p.is_symlink():
+            await asyncio.to_thread(p.unlink, missing_ok=True)
+        elif p.is_dir():
+            if aioshutil is not None:
+                await aioshutil.rmtree(p, ignore_errors=True)
+            else:
+                await asyncio.to_thread(shutil.rmtree, p, ignore_errors=True)
+    except Exception as e:
+        logger.warning(f"Failed to async-remove {path}: {e}")

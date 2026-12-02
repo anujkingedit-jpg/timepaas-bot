@@ -14,11 +14,13 @@ for env_candidate in [
     if env_candidate.exists():
         load_dotenv(env_candidate, override=True)
 
-# Telegram API, Bot Token & Session String
+# Telegram API, Bot Token & Session Strings
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 SESSION_STRING = os.getenv("SESSION_STRING", "").strip().strip('"\'')
+USER_SESSION_STRING = os.getenv("USER_SESSION_STRING", "").strip().strip('"\'')
+HYBRID_LEECH = os.getenv("HYBRID_LEECH", "true").strip().lower() in ("1", "true", "yes", "on")
 TELEGRAM_DC_ID = int(os.getenv("TELEGRAM_DC_ID", "5"))
 
 if API_ID:
@@ -41,6 +43,8 @@ MAX_USER_TASKS = int(os.getenv("MAX_USER_TASKS", "50"))
 PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", "3.0"))
 MIN_FREE_DISK_GB = float(os.getenv("MIN_FREE_DISK_GB", "3.0"))
 ARIA2_CONNECTIONS = int(os.getenv("ARIA2_CONNECTIONS", "16"))
+ARIA2_RPC_PORT = int(os.getenv("ARIA2_RPC_PORT", "6800"))
+ARIA2_RPC_SECRET = os.getenv("ARIA2_RPC_SECRET", "").strip()
 ALBUM_CONCURRENT_DOWNLOADS = int(os.getenv("ALBUM_CONCURRENT_DOWNLOADS", "8"))
 
 # Optional Cookies File for yt-dlp (Instagram, restricted YouTube, TikTok, X)
@@ -76,8 +80,9 @@ EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
 
 DATABASE_PATH = ROOT_DIR / "bot_database.db"
 
-# 1.95 GiB size limit for Telegram Bot API uploads (safety buffer below 2000 MiB)
+# 1.95 GiB default limit for standard Bot API uploads, 3.90 GiB when Premium user session is active
 MAX_SPLIT_SIZE_BYTES = int(1.95 * 1024 * 1024 * 1024)
+PREMIUM_SPLIT_SIZE_BYTES = int(3.90 * 1024 * 1024 * 1024)
 
 # Optional Streamtape API Credentials
 STREAMTAPE_LOGIN = os.getenv("STREAMTAPE_LOGIN", "").strip().strip('"\'')

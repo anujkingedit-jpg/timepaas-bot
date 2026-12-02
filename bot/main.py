@@ -17,6 +17,8 @@ from bot.config import (
     STREAMTAPE_LOGIN, STREAMTAPE_KEY, ROOT_DIR
 )
 from bot.core.cleaner import clean_temp_directories
+from bot.core.aria2_manager import aria2_manager
+from bot.core.telegram_manager import TelegramManager, _filter_supported_client_kwargs, _disabled_link_preview
 from bot.core.queue_manager import queue_manager
 from bot.database import init_db, set_dump_channel, get_dump_channel
 
@@ -94,9 +96,15 @@ def create_bot_client() -> Client:
         api_hash=API_HASH,
         workers=32,
         max_concurrent_transmissions=10,
+        max_message_cache_size=15000,
+        max_topic_cache_size=15000,
+        sleep_threshold=15,
         parse_mode=enums.ParseMode.HTML,
         plugins=dict(root="bot/handlers")
     )
+    lp = _disabled_link_preview()
+    if lp is not None:
+        client_kwargs["link_preview_options"] = lp
 
     if SESSION_STRING:
         logger.info("Starting bot using pre-authenticated SESSION_STRING (bypasses ImportBotAuthorization).")
@@ -108,7 +116,7 @@ def create_bot_client() -> Client:
             client_kwargs["name"] = str(ROOT_DIR / "bot" / "timepass_bot_session")
         client_kwargs["bot_token"] = BOT_TOKEN
 
-    app = Client(**client_kwargs)
+    app = Client(**_filter_supported_client_kwargs(client_kwargs))
     if not SESSION_STRING:
         patch_pyrogram_initial_dc(app, TELEGRAM_DC_ID)
     return app
@@ -132,12 +140,17 @@ async def run_app(dump_cli=None):
     logger.info("Cleaning leftover temporary files...")
     clean_temp_directories()
 
+    # Start persistent aria2c RPC daemon (aioaria2) if aria2c is installed
+    await aria2_manager.ensure_started()
+
     # Create client while event loop is active
     app = create_bot_client()
+    TelegramManager.bot = app
 
     try:
         async with app:
             logger.info("Bot started successfully on MTProto client.")
+            await TelegramManager.start_user()
             if STREAMTAPE_LOGIN and STREAMTAPE_KEY:
                 logger.info(f"Streamtape Official API: ENABLED (User: {STREAMTAPE_LOGIN[:4]}***)")
             else:
@@ -156,6 +169,9 @@ async def run_app(dump_cli=None):
                 "To connect instantly without hitting Telegram auth servers, set SESSION_STRING in your configuration."
             )
         raise
+    finally:
+        await TelegramManager.stop_user()
+        await aria2_manager.close()
 
 
 def main():

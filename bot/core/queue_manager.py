@@ -11,6 +11,11 @@ try:
     from pyrogram import enums
     from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
     from pyrogram.errors import FloodWait, MessageNotModified
+    try:
+        from pyrogram.errors import FloodPremiumWait
+    except ImportError:
+        class FloodPremiumWait(FloodWait):
+            pass
     HTML_PARSE_MODE = enums.ParseMode.HTML
 except ImportError:
     HTML_PARSE_MODE = None
@@ -18,6 +23,8 @@ except ImportError:
     InlineKeyboardButton = None
     class FloodWait(Exception):
         value = 0
+    class FloodPremiumWait(FloodWait):
+        pass
     class MessageNotModified(Exception):
         pass
 from bot.config import (
@@ -29,17 +36,24 @@ from bot.config import (
     MAX_SPLIT_SIZE_BYTES,
     ALBUM_CONCURRENT_DOWNLOADS
 )
-from bot.core.cleaner import remove_path, get_free_disk_gb
+from bot.core.cleaner import remove_path, async_remove_path, get_free_disk_gb
 from bot.core.progress import (
     update_status_message,
     update_album_pipeline_dashboard,
     format_size,
     format_time
 )
-from bot.core.downloader import download_direct_stream, download_m3u8_stream, derive_filename
+from bot.core.downloader import (
+    download_direct_stream,
+    download_m3u8_stream,
+    download_ytdlp_media,
+    download_gallery_dl,
+    derive_filename
+)
 from bot.core.splitter import split_video_file
-from bot.core.archive_manager import is_archive_file, extract_archive
+from bot.core.archive_manager import is_archive_file, async_extract_archive
 from bot.core.uploader import upload_file, upload_photo_albums, upload_video_albums, upload_single_to_dump, deliver_dumped_album
+from bot.core.telegram_manager import TelegramManager
 from bot.extractors.manager import extract_media_link
 from bot.database import get_user_settings, get_dump_channel
 from bot.core.sorter import split_into_album_chunks
@@ -59,6 +73,30 @@ class DownloadTask:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     error_msg: str = ""
     start_time: float = field(default_factory=time.time)
+    file_name: str = ""
+    current_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    archive_password: str | None = None
+
+
+def _split_url_and_password(raw_url: str) -> tuple[str, str | None]:
+    """
+    Parses optional trailing '::password' on direct archive URLs while keeping
+    host-managed '::password' intact for MediaFire / 1Fichier / SwissTransfer.
+    """
+    u = raw_url.strip()
+    if "::" not in u:
+        return u, None
+    scheme_end = u.find("://")
+    search_from = scheme_end + 3 if scheme_end != -1 else 0
+    idx = u.rfind("::", search_from)
+    if idx == -1:
+        return u, None
+    host = (urlparse(u[:idx]).hostname or "").lower()
+    if any(h in host for h in ("mediafire.com", "1fichier.com", "swisstransfer.com")):
+        return u, u[idx + 2:]
+    return u[:idx], u[idx + 2:]
 
 
 @dataclass
@@ -297,8 +335,12 @@ class QueueManager:
                 force=True
             )
 
+            clean_url, archive_password = _split_url_and_password(task.url)
+            if archive_password:
+                task.archive_password = archive_password
+
             try:
-                media_info = await asyncio.wait_for(extract_media_link(task.url), timeout=60.0)
+                media_info = await asyncio.wait_for(extract_media_link(clean_url), timeout=60.0)
             except asyncio.TimeoutError:
                 raise RuntimeError("Extraction timed out after 60s (host unresponsive).")
 
@@ -310,7 +352,8 @@ class QueueManager:
 
             stream_url = media_info["url"]
             stream_type = media_info.get("type", "direct")
-            title = resolve_clean_title(media_info, task.url)
+            title = resolve_clean_title(media_info, clean_url)
+            task.file_name = title
             headers = media_info.get("headers", {})
 
             # Step 2: Download
@@ -321,6 +364,10 @@ class QueueManager:
             async def dl_progress(current, total):
                 if task.cancel_event.is_set():
                     raise asyncio.CancelledError()
+                elapsed = max(0.01, time.time() - start_dl_time)
+                task.current_bytes = current
+                task.total_bytes = total
+                task.speed_bps = current / elapsed if current > 0 else 0.0
                 action_text = "📥 Downloading video for album..." if is_album_mode else "📥 Downloading media stream..."
                 await update_status_message(
                     client=client,
@@ -335,7 +382,52 @@ class QueueManager:
                     is_album=is_album_mode
                 )
 
-            if stream_type == "m3u8":
+            if stream_type == "gallery":
+                gallery_res = await download_gallery_dl(
+                    url=stream_url,
+                    target_dir=task_dir / "gallery",
+                    progress_callback=dl_progress,
+                    cancel_event=task.cancel_event
+                )
+                if not gallery_res.get("success"):
+                    raise RuntimeError("Gallery download completed with no media files.")
+
+                await self._wait_for_active_chat_batch(task.chat_id, task.batch_id, task.cancel_event)
+                task.status = "Uploading Gallery"
+                if gallery_res["images"]:
+                    await upload_photo_albums(client, task.chat_id, gallery_res["images"])
+                for vid in gallery_res["videos"]:
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    await upload_file(
+                        client=client,
+                        chat_id=task.chat_id,
+                        file_path=vid,
+                        caption=f"🎬 `{vid.name}`",
+                        custom_thumb=user_settings.get("custom_thumb")
+                    )
+                for other_f in gallery_res["others"]:
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    await upload_file(
+                        client=client,
+                        chat_id=task.chat_id,
+                        file_path=other_f,
+                        caption=f"📎 `{other_f.name}`",
+                        as_document=True
+                    )
+                task.status = "Done"
+                await self._handle_task_completion(client, task, "Done")
+                return
+            elif stream_type == "ytdlp":
+                downloaded_file = await download_ytdlp_media(
+                    url=stream_url,
+                    target_path=target_path.with_suffix(".mp4"),
+                    headers=headers,
+                    progress_callback=dl_progress,
+                    cancel_event=task.cancel_event
+                )
+            elif stream_type == "m3u8":
                 downloaded_file = await download_m3u8_stream(
                     m3u8_url=stream_url,
                     target_path=target_path.with_suffix(".mp4"),
@@ -355,7 +447,7 @@ class QueueManager:
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError()
 
-            # Step 3: Handle ZIP / Archive files
+            # Step 3: Handle Archive files (.zip, .rar, .7z, split & password archives)
             if user_settings.get("auto_extract_zip", True) and is_archive_file(downloaded_file):
                 task.status = "Extracting Archive"
                 await update_status_message(
@@ -363,17 +455,18 @@ class QueueManager:
                     chat_id=task.chat_id,
                     message_id=task.status_msg_id,
                     task_id=task.id,
-                    action="📦 Extracting images & videos from ZIP...",
+                    action="📦 Extracting media from archive...",
                     force=True
                 )
 
-                archive_result = extract_archive(downloaded_file, task.id)
+                archive_result = await async_extract_archive(
+                    downloaded_file, task.id, password=task.archive_password
+                )
 
                 if archive_result["is_encrypted"]:
-                    # Password protected: send raw zip as document
                     await client.send_message(
                         chat_id=task.chat_id,
-                        text=f"⚠️ **Note:** `{downloaded_file.name}` is password-protected. Uploading as raw archive document."
+                        text=f"⚠️ **Note:** `{downloaded_file.name}` is password-protected. Uploading as raw archive document (Tip: append `::password` to link to auto-extract)."
                     )
                 elif archive_result["success"] and (archive_result["videos"] or archive_result["images"]):
                     img_count = len(archive_result["images"])
@@ -387,7 +480,7 @@ class QueueManager:
                     await self._wait_for_active_chat_batch(task.chat_id, task.batch_id, task.cancel_event)
                     task.status = "Uploading Media"
 
-                    # 1. Send raw ZIP file if user chose 'zip' or 'both'
+                    # 1. Send raw Archive file if user chose 'zip' or 'both'
                     if choice in ("zip", "both"):
                         await upload_file(
                             client=client,
@@ -413,27 +506,30 @@ class QueueManager:
                             custom_thumb=user_settings.get("custom_thumb")
                         )
 
-                    remove_path(archive_result["extract_path"])
+                    await async_remove_path(archive_result["extract_path"])
                     task.status = "Done"
                     await self._handle_task_completion(client, task, "Done")
                     return
 
-            # Step 4: Video Splitting Check (> 1.95 GB)
+            # Step 4: Video Splitting Check (1.95 GiB standard / 3.90 GiB with Premium Hybrid User session)
             if not downloaded_file.exists():
                 raise FileNotFoundError(f"Downloaded media file not found: {downloaded_file.name}")
 
+            dump_channel = await get_dump_channel()
+            split_limit = TelegramManager.get_effective_split_limit(task.chat_id, dump_channel)
             parts_to_upload = [downloaded_file]
-            if downloaded_file.stat().st_size > MAX_SPLIT_SIZE_BYTES:
+            if downloaded_file.stat().st_size > split_limit:
+                limit_gb = split_limit / (1024 ** 3)
                 task.status = "Splitting"
                 await update_status_message(
                     client=client,
                     chat_id=task.chat_id,
                     message_id=task.status_msg_id,
                     task_id=task.id,
-                    action="✂ File > 1.95GB. Splitting into parts...",
+                    action=f"✂ File > {limit_gb:.2f}GB. Splitting into parts...",
                     force=True
                 )
-                parts_to_upload = await split_video_file(downloaded_file, MAX_SPLIT_SIZE_BYTES)
+                parts_to_upload = await split_video_file(downloaded_file, split_limit)
                 # Free disk space immediately by removing original oversized file if split succeeded
                 if len(parts_to_upload) > 1 and downloaded_file not in parts_to_upload:
                     try:
@@ -485,6 +581,11 @@ class QueueManager:
                 async def up_progress(current, total):
                     if task.cancel_event.is_set():
                         raise asyncio.CancelledError()
+                    elapsed = max(0.01, time.time() - start_up_time)
+                    task.file_name = part.name
+                    task.current_bytes = current
+                    task.total_bytes = total or part_size
+                    task.speed_bps = current / elapsed if current > 0 else 0.0
                     await update_status_message(
                         client=client,
                         chat_id=task.chat_id,
@@ -499,14 +600,36 @@ class QueueManager:
                     )
 
                 caption = user_settings.get("custom_caption") or f"🎬 `{part.name}`"
-                await upload_file(
-                    client=client,
-                    chat_id=task.chat_id,
-                    file_path=part,
-                    caption=caption,
-                    custom_thumb=user_settings.get("custom_thumb"),
-                    progress_callback=up_progress
-                )
+                if (
+                    part_size > MAX_SPLIT_SIZE_BYTES
+                    and dump_channel
+                    and TelegramManager.is_premium_user
+                    and task.chat_id > 0
+                ):
+                    # Upload 2GB-4GB file via Premium User session to Dump Channel, then relay to private chat
+                    dumped = await upload_single_to_dump(
+                        client=client,
+                        dump_chat_id=dump_channel,
+                        file_path=part,
+                        caption=caption,
+                        custom_thumb=user_settings.get("custom_thumb"),
+                        progress_callback=up_progress
+                    )
+                    await deliver_dumped_album(
+                        client=client,
+                        target_chat_id=task.chat_id,
+                        dump_chat_id=dump_channel,
+                        dumped_items=[dumped]
+                    )
+                else:
+                    await upload_file(
+                        client=client,
+                        chat_id=task.chat_id,
+                        file_path=part,
+                        caption=caption,
+                        custom_thumb=user_settings.get("custom_thumb"),
+                        progress_callback=up_progress
+                    )
 
             task.status = "Done"
             await self._handle_task_completion(client, task, "Done")
@@ -522,7 +645,7 @@ class QueueManager:
             await self._handle_task_completion(client, task, "Failed")
 
         finally:
-            remove_path(task_dir)
+            await async_remove_path(task_dir)
 
     async def _handle_task_completion(self, client, task: DownloadTask, outcome: str):
         # Decrement user task count
@@ -553,9 +676,10 @@ class QueueManager:
                         text=f"<blockquote>❌ <b>Task Failed</b>\n🔗 <code>{task.url}</code>\n<b>Reason:</b> <code>{task.error_msg}</code></blockquote>"
                     )
                 break  # Success
-            except FloodWait as fw:
-                logger.warning(f"FloodWait updating task status ({task.id}): sleeping {fw.value + 1}s")
-                await asyncio.sleep(fw.value + 1)
+            except (FloodWait, FloodPremiumWait) as fw:
+                wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                logger.warning(f"FloodWait updating task status ({task.id}): sleeping {wait_s}s")
+                await asyncio.sleep(wait_s)
             except (MessageNotModified, Exception) as e:
                 logger.debug(f"Could not update final task status for {task.id}: {e}")
                 break
@@ -768,7 +892,15 @@ class QueueManager:
                                     }
                                 await refresh_dashboard()
 
-                            if stream_type == "m3u8":
+                            if stream_type == "ytdlp":
+                                dl_file = await download_ytdlp_media(
+                                    url=stream_url,
+                                    target_path=target_path.with_suffix(".mp4"),
+                                    headers=headers,
+                                    progress_callback=dl_progress,
+                                    cancel_event=batch.cancel_event
+                                )
+                            elif stream_type == "m3u8":
                                 dl_file = await download_m3u8_stream(
                                     m3u8_url=stream_url,
                                     target_path=target_path.with_suffix(".mp4"),
@@ -785,11 +917,12 @@ class QueueManager:
                                     cancel_event=batch.cancel_event
                                 )
 
-                            # Ensure album items exceeding Telegram limit are split safely
+                            # Ensure album items exceeding effective Telegram limit are split safely
+                            album_split_limit = TelegramManager.get_effective_split_limit(batch.chat_id, dump_channel)
                             album_parts = [dl_file]
-                            if dl_file.exists() and dl_file.stat().st_size > MAX_SPLIT_SIZE_BYTES:
-                                logger.info(f"Album item {dl_file.name} exceeds {MAX_SPLIT_SIZE_BYTES} bytes. Splitting...")
-                                split_parts = await split_video_file(dl_file, MAX_SPLIT_SIZE_BYTES)
+                            if dl_file.exists() and dl_file.stat().st_size > album_split_limit:
+                                logger.info(f"Album item {dl_file.name} exceeds {album_split_limit} bytes. Splitting...")
+                                split_parts = await split_video_file(dl_file, album_split_limit)
                                 if len(split_parts) > 1 and dl_file not in split_parts:
                                     dl_file.unlink(missing_ok=True)
                                 album_parts = split_parts
@@ -949,7 +1082,7 @@ class QueueManager:
                             if total_files > 10:
                                 batch.is_delivering = False
                             current_up_info = None
-                            remove_path(c_dir)
+                            await async_remove_path(c_dir)
                             await refresh_dashboard(force=True)
 
                     prev_chunk_dir = chunk_dir
@@ -957,13 +1090,13 @@ class QueueManager:
                         run_chunk_upload(chunk_ready_items, chunk_idx, chunk_dir)
                     )
                 else:
-                    remove_path(chunk_dir)
+                    await async_remove_path(chunk_dir)
 
             # Wait for final upload to complete
             if current_upload_task:
                 await current_upload_task
                 if prev_chunk_dir:
-                    remove_path(prev_chunk_dir)
+                    await async_remove_path(prev_chunk_dir)
                     prev_chunk_dir = None
 
         finally:
@@ -978,7 +1111,7 @@ class QueueManager:
 
             # Clean any remaining temp directories for this batch
             for p in DOWNLOAD_DIR.glob(f"album_{batch.batch_id}_*"):
-                remove_path(p)
+                await async_remove_path(p)
 
             # Finish dashboard message
             if batch.cancel_event.is_set():
@@ -990,8 +1123,9 @@ class QueueManager:
                             text=f"<blockquote>🚫 <b>Album Batch Cancelled</b>\n🆔 <code>{batch.batch_id[:8]}</code></blockquote>"
                         )
                         break
-                    except FloodWait as fw:
-                        await asyncio.sleep(fw.value + 1)
+                    except (FloodWait, FloodPremiumWait) as fw:
+                        wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                        await asyncio.sleep(wait_s)
                     except Exception:
                         break
             else:
@@ -1059,9 +1193,10 @@ class QueueManager:
                     await client.send_message(**send_kwargs)
                     await asyncio.sleep(0.5)
                     break
-                except FloodWait as fw:
-                    logger.warning(f"FloodWait in batch summary send: sleeping {fw.value + 1}s")
-                    await asyncio.sleep(fw.value + 1)
+                except (FloodWait, FloodPremiumWait) as fw:
+                    wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                    logger.warning(f"FloodWait in batch summary send: sleeping {wait_s}s")
+                    await asyncio.sleep(wait_s)
                 except Exception as e:
                     logger.error(f"Failed to send batch summary chunk for {batch.batch_id}: {e}")
                     break

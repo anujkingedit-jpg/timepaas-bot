@@ -10,6 +10,8 @@ except ImportError:
     Client = _MockClient
     CallbackQuery = object
 from bot.core.queue_manager import queue_manager
+from bot.core.aria2_manager import aria2_manager
+from bot.core.progress import render_global_status_text
 from bot.handlers.commands import is_authorized
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,21 @@ async def callback_handler(client: Client, callback: CallbackQuery):
 
     if not is_authorized(user_id):
         await callback.answer("⛔ Access denied.", show_alert=True)
+        return
+
+    if data.startswith("status:"):
+        parts = data.split(":")
+        page = 0
+        if len(parts) >= 3 and parts[2].isdigit():
+            page = int(parts[2])
+        active_tasks = [t for t in queue_manager.tasks.values() if t.status not in ("Done", "Failed", "Cancelled")]
+        aria2_speed = await aria2_manager.get_global_speed()
+        text, markup = render_global_status_text(active_tasks, aria2_speed_bps=aria2_speed, page=page)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+        await callback.answer("🔄 Status updated!", show_alert=False)
         return
 
     if data.startswith("hud:"):

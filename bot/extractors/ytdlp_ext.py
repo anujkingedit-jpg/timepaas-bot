@@ -54,12 +54,32 @@ def _ytdlp_extract_sync(url: str) -> dict:
             ext = info.get("ext", "mp4")
             stream_url = info.get("url")
             headers = info.get("http_headers", {})
+            requested_formats = info.get("requested_formats") or []
+
+            # Multi-stream DASH / adaptive video+audio (e.g. YouTube 1080p/4K, Reddit, Vimeo):
+            # Route directly through auto-highest-quality yt-dlp downloader + FFmpeg merge (no quality menu).
+            if len(requested_formats) >= 2:
+                return {
+                    "type": "ytdlp",
+                    "url": url,
+                    "title": f"{title}.mp4",
+                    "headers": headers,
+                }
 
             # If formats are available and stream_url is not direct or is m3u8
             if not stream_url and "formats" in info:
                 formats = [f for f in info["formats"] if f.get("url")]
                 if formats:
-                    stream_url = formats[-1].get("url")
+                    best_fmt = formats[-1]
+                    # Avoid downloading silent video-only stream if separate audio exists
+                    if best_fmt.get("acodec") == "none" and best_fmt.get("vcodec") != "none":
+                        return {
+                            "type": "ytdlp",
+                            "url": url,
+                            "title": f"{title}.mp4",
+                            "headers": headers,
+                        }
+                    stream_url = best_fmt.get("url")
 
             if stream_url:
                 is_m3u8 = ".m3u8" in stream_url or info.get("protocol") in ("m3u8", "m3u8_native")

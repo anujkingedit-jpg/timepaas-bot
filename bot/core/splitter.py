@@ -5,6 +5,11 @@ import logging
 from pathlib import Path
 from bot.config import MAX_SPLIT_SIZE_BYTES
 
+try:
+    from natsort import natsorted
+except ImportError:
+    natsorted = sorted
+
 logger = logging.getLogger(__name__)
 
 # Safe threshold under Telegram's strict 2000 MB limit (1.90 GB to account for VBR spikes)
@@ -92,7 +97,7 @@ async def split_video_file(file_path: Path, target_part_size: int = SAFE_SPLIT_L
         _, stderr = await proc.communicate()
 
         # Collect generated parts matching the pattern
-        generated = sorted(parent_dir.glob(f"{stem}.part[0-9][0-9][0-9]{ext}"))
+        generated = natsorted(parent_dir.glob(f"{stem}.part[0-9][0-9][0-9]{ext}"), key=lambda p: p.name)
         if generated and len(generated) > 1:
             # Verify all generated parts are non-empty and under target_part_size
             valid = True
