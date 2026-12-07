@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import uuid
 import asyncio
 import logging
@@ -501,6 +502,9 @@ async def upload_single_to_dump(
 
     sent = None
     max_retries = 3
+    t0 = time.monotonic()
+    size_mb = file_size / (1024 * 1024)
+    logger.info(f"Starting dump upload ({size_mb:.1f} MB): {file_path.name}")
 
     async with _UPLOAD_SEMAPHORE:
         try:
@@ -517,6 +521,7 @@ async def upload_single_to_dump(
                         supports_streaming=True,
                         progress=progress_callback
                     )
+                    logger.info(f"Dump upload finished ({file_path.name}, {size_mb:.1f} MB) in {time.monotonic() - t0:.1f}s")
                     break
                 except (FloodWait, FloodPremiumWait) as fw:
                     wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
@@ -533,6 +538,7 @@ async def upload_single_to_dump(
                         thumb=actual_thumb,
                         progress=progress_callback
                     )
+                    logger.info(f"Dump document upload finished ({file_path.name}, {size_mb:.1f} MB) in {time.monotonic() - t0:.1f}s")
                     break
                 except (TimeoutError, asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, OSError) as net_err:
                     logger.warning(

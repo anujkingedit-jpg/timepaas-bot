@@ -131,7 +131,29 @@ class TestBurstAndSpeedUpgrades(unittest.TestCase):
             self.assertTrue(client.send_message_draft.called)
 
             await clear_live_draft(client, chat_id, 777)
-            self.assertEqual(client.send_message_draft.call_count, 2)
+            self.assertEqual(client.send_message_draft.call_count, 1)
+            self.assertNotIn(f"{chat_id}:777", _LAST_DRAFT_TEXT)
+
+            # Also verify batch _live_active_ups upload progress renders cleanly in live draft
+            mock_batch = MagicMock()
+            mock_batch.total_count = 3
+            mock_batch.done_count = 1
+            mock_batch.failed_count = 0
+            mock_batch.cancelled_count = 0
+            mock_batch._live_active_dls = {}
+            mock_batch._live_active_ups = {
+                "part02.mp4": {
+                    "file_name": "part02.mp4",
+                    "current": 40 * 1024 * 1024,
+                    "total": 100 * 1024 * 1024,
+                    "speed_str": "12.5 MB/s",
+                    "speed_bps": 12_500_000,
+                }
+            }
+            up_draft = render_chat_draft_text([], [mock_batch], aria2_speed_bps=0)
+            self.assertIn("📤", up_draft)
+            self.assertIn("part02.mp4", up_draft)
+            self.assertIn("12.5 MB/s", up_draft)
 
         asyncio.run(run_test())
 
@@ -226,6 +248,96 @@ class TestBurstAndSpeedUpgrades(unittest.TestCase):
             queue_manager._delivery_queues.pop(chat_id, None)
             queue_manager._user_task_counts.pop(chat_id, None)
             queue_manager.batches.clear()
+
+        asyncio.run(run_test())
+
+    def test_semaphore_released_before_wait_delivery_turn_no_deadlock(self):
+        """
+        Regression test: single tasks waiting in wait_delivery_turn() MUST NOT hold
+        queue_manager.semaphore, otherwise an earlier album batch waiting to acquire
+        queue_manager.semaphore for downloads deadlocks permanently.
+        """
+        async def run_test():
+            import tempfile
+            from pathlib import Path
+
+            qm = QueueManager()
+            qm.semaphore = asyncio.Semaphore(1)
+            chat_id = 888001
+
+            qm.register_delivery_order(chat_id, "album_b1", 10)
+            qm.register_delivery_order(chat_id, "single_b2", 11)
+            qm._delivery_queues[chat_id] = [
+                (uid, seq, bid, time.monotonic() - 2.0)
+                for uid, seq, bid, _ in qm._delivery_queues[chat_id]
+            ]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sample_file = Path(tmpdir) / "clip.mp4"
+                sample_file.write_bytes(b"video-data")
+
+                t2 = DownloadTask(
+                    id="single_t2",
+                    user_id=1,
+                    chat_id=chat_id,
+                    url="https://example.com/clip.mp4",
+                    status_msg_id=0,
+                    batch_id="single_b2",
+                )
+                qm.tasks[t2.id] = t2
+
+                client = MagicMock()
+                client.delete_messages = AsyncMock()
+
+                events = []
+
+                async def earlier_album_worker():
+                    # Wait briefly until single_t2 enters wait_delivery_turn
+                    for _ in range(50):
+                        if "single_waiting" in events:
+                            break
+                        await asyncio.sleep(0.01)
+                    # Must be able to acquire qm.semaphore (not held by waiting single_t2!)
+                    await asyncio.wait_for(qm.semaphore.acquire(), timeout=1.0)
+                    try:
+                        events.append("album_downloaded")
+                    finally:
+                        qm.semaphore.release()
+                    await qm.release_delivery_turn(chat_id, "album_b1")
+                    events.append("album_released")
+
+                async def fake_wait_turn(cid, bid, cancel_event=None):
+                    events.append("single_waiting")
+                    await QueueManager.wait_delivery_turn(qm, cid, bid, cancel_event)
+
+                with patch("bot.core.queue_manager.get_user_settings", new_callable=AsyncMock, return_value={}), \
+                     patch("bot.core.queue_manager.extract_media_link", new_callable=AsyncMock, return_value={"url": "https://cdn.example.com/clip.mp4", "type": "direct"}), \
+                     patch("bot.core.queue_manager.download_direct_stream", new_callable=AsyncMock, return_value=sample_file), \
+                     patch("bot.core.queue_manager.get_dump_channel", new_callable=AsyncMock, return_value=None), \
+                     patch("bot.core.queue_manager.upload_file", new_callable=AsyncMock), \
+                     patch("bot.core.queue_manager.async_remove_path", new_callable=AsyncMock), \
+                     patch.object(qm, "ensure_chat_draft_ticker", return_value=None), \
+                     patch.object(qm, "wait_delivery_turn", side_effect=fake_wait_turn):
+                    await asyncio.wait_for(
+                        asyncio.gather(qm._process_task(client, t2), earlier_album_worker()),
+                        timeout=3.0,
+                    )
+
+                self.assertEqual(events, ["single_waiting", "album_downloaded", "album_released"])
+                self.assertEqual(t2.status, "Done")
+
+        asyncio.run(run_test())
+
+    def test_big_upload_cap_and_session_recovery(self):
+        from bot.core.uploader import _UPLOAD_SEMAPHORE
+        from bot.core.parallel_upload import _get_big_upload_sem
+
+        # Preserves uploader semaphore invariant expected by existing suite
+        self.assertEqual(_UPLOAD_SEMAPHORE._value, 4)
+
+        async def run_test():
+            sem = _get_big_upload_sem()
+            self.assertEqual(sem._value, 2)
 
         asyncio.run(run_test())
 

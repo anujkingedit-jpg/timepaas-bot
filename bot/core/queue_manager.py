@@ -473,8 +473,7 @@ class QueueManager:
                     await self._handle_task_completion(client, task, "Cancelled")
                     continue
 
-                async with self.semaphore:
-                    await self._process_task(client, task)
+                await self._process_task(client, task)
 
             except Exception as e:
                 logger.error(f"Worker {worker_id} unhandled exception on task {task.id}: {e}", exc_info=True)
@@ -491,78 +490,106 @@ class QueueManager:
 
         try:
             self.ensure_chat_draft_ticker(client, task.chat_id)
-            # Step 1: Extraction
-            task.status = "Extracting"
-            if task.status_msg_id and task.chat_id not in self._chat_draft_tasks:
-                await update_status_message(
-                    client=client,
-                    chat_id=task.chat_id,
-                    message_id=task.status_msg_id,
-                    task_id=task.id,
-                    action="🔍 Resolving media stream...",
-                    file_name=task.url.split("/")[-1] or "Media Stream",
-                    is_album=is_album_mode,
-                    force=True
-                )
-
-            clean_url, archive_password = _split_url_and_password(task.url)
-            if archive_password:
-                task.archive_password = archive_password
-
-            try:
-                media_info = await asyncio.wait_for(extract_media_link(clean_url), timeout=60.0)
-            except asyncio.TimeoutError:
-                raise RuntimeError("Extraction timed out after 60s (host unresponsive).")
-
-            if not media_info or not media_info.get("url"):
-                raise RuntimeError("No downloadable video or media stream could be extracted from page.")
-
-            if task.cancel_event.is_set():
-                raise asyncio.CancelledError()
-
-            stream_url = media_info["url"]
-            stream_type = media_info.get("type", "direct")
-            title = resolve_clean_title(media_info, clean_url)
-            task.file_name = title
-            headers = media_info.get("headers", {})
-
-            # Step 2: Download
-            task.status = "Downloading"
-            target_path = task_dir / title
-            start_dl_time = time.time()
-
-            async def dl_progress(current, total):
-                if task.cancel_event.is_set():
-                    raise asyncio.CancelledError()
-                elapsed = max(0.01, time.time() - start_dl_time)
-                task.current_bytes = current
-                task.total_bytes = total
-                task.speed_bps = current / elapsed if current > 0 else 0.0
-                action_text = "📥 Downloading video for album..." if is_album_mode else "📥 Downloading media stream..."
+            async with self.semaphore:
+                # Step 1: Extraction
+                task.status = "Extracting"
                 if task.status_msg_id and task.chat_id not in self._chat_draft_tasks:
                     await update_status_message(
                         client=client,
                         chat_id=task.chat_id,
                         message_id=task.status_msg_id,
                         task_id=task.id,
-                        action=action_text,
-                        current=current,
-                        total=total,
-                        start_time=start_dl_time,
-                        file_name=title,
-                        is_album=is_album_mode
+                        action="🔍 Resolving media stream...",
+                        file_name=task.url.split("/")[-1] or "Media Stream",
+                        is_album=is_album_mode,
+                        force=True
                     )
 
-            if stream_type == "gallery":
-                gallery_res = await download_gallery_dl(
-                    url=stream_url,
-                    target_dir=task_dir / "gallery",
-                    progress_callback=dl_progress,
-                    cancel_event=task.cancel_event
-                )
-                if not gallery_res.get("success"):
-                    raise RuntimeError("Gallery download completed with no media files.")
+                clean_url, archive_password = _split_url_and_password(task.url)
+                if archive_password:
+                    task.archive_password = archive_password
 
+                try:
+                    media_info = await asyncio.wait_for(extract_media_link(clean_url), timeout=60.0)
+                except asyncio.TimeoutError:
+                    raise RuntimeError("Extraction timed out after 60s (host unresponsive).")
+
+                if not media_info or not media_info.get("url"):
+                    raise RuntimeError("No downloadable video or media stream could be extracted from page.")
+
+                if task.cancel_event.is_set():
+                    raise asyncio.CancelledError()
+
+                stream_url = media_info["url"]
+                stream_type = media_info.get("type", "direct")
+                title = resolve_clean_title(media_info, clean_url)
+                task.file_name = title
+                headers = media_info.get("headers", {})
+
+                # Step 2: Download
+                task.status = "Downloading"
+                target_path = task_dir / title
+                start_dl_time = time.time()
+
+                async def dl_progress(current, total):
+                    if task.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    elapsed = max(0.01, time.time() - start_dl_time)
+                    task.current_bytes = current
+                    task.total_bytes = total
+                    task.speed_bps = current / elapsed if current > 0 else 0.0
+                    action_text = "📥 Downloading video for album..." if is_album_mode else "📥 Downloading media stream..."
+                    if task.status_msg_id and task.chat_id not in self._chat_draft_tasks:
+                        await update_status_message(
+                            client=client,
+                            chat_id=task.chat_id,
+                            message_id=task.status_msg_id,
+                            task_id=task.id,
+                            action=action_text,
+                            current=current,
+                            total=total,
+                            start_time=start_dl_time,
+                            file_name=title,
+                            is_album=is_album_mode
+                        )
+
+                if stream_type == "gallery":
+                    gallery_res = await download_gallery_dl(
+                        url=stream_url,
+                        target_dir=task_dir / "gallery",
+                        progress_callback=dl_progress,
+                        cancel_event=task.cancel_event
+                    )
+                    if not gallery_res.get("success"):
+                        raise RuntimeError("Gallery download completed with no media files.")
+                elif stream_type == "ytdlp":
+                    downloaded_file = await download_ytdlp_media(
+                        url=stream_url,
+                        target_path=target_path.with_suffix(".mp4"),
+                        headers=headers,
+                        progress_callback=dl_progress,
+                        cancel_event=task.cancel_event
+                    )
+                elif stream_type == "m3u8":
+                    downloaded_file = await download_m3u8_stream(
+                        m3u8_url=stream_url,
+                        target_path=target_path.with_suffix(".mp4"),
+                        headers=headers,
+                        progress_callback=dl_progress,
+                        cancel_event=task.cancel_event
+                    )
+                else:
+                    downloaded_file = await download_direct_stream(
+                        url=stream_url,
+                        target_path=target_path,
+                        headers=headers,
+                        progress_callback=dl_progress,
+                        cancel_event=task.cancel_event
+                    )
+
+            # self.semaphore released before splitting / delivery turn waiting / uploading
+            if stream_type == "gallery":
+                await self.wait_delivery_turn(task.chat_id, task.batch_id, task.cancel_event)
                 await self._wait_for_active_chat_batch(task.chat_id, task.batch_id, task.cancel_event)
                 task.status = "Uploading Gallery"
                 if gallery_res["images"]:
@@ -590,30 +617,6 @@ class QueueManager:
                 task.status = "Done"
                 await self._handle_task_completion(client, task, "Done")
                 return
-            elif stream_type == "ytdlp":
-                downloaded_file = await download_ytdlp_media(
-                    url=stream_url,
-                    target_path=target_path.with_suffix(".mp4"),
-                    headers=headers,
-                    progress_callback=dl_progress,
-                    cancel_event=task.cancel_event
-                )
-            elif stream_type == "m3u8":
-                downloaded_file = await download_m3u8_stream(
-                    m3u8_url=stream_url,
-                    target_path=target_path.with_suffix(".mp4"),
-                    headers=headers,
-                    progress_callback=dl_progress,
-                    cancel_event=task.cancel_event
-                )
-            else:
-                downloaded_file = await download_direct_stream(
-                    url=stream_url,
-                    target_path=target_path,
-                    headers=headers,
-                    progress_callback=dl_progress,
-                    cancel_event=task.cancel_event
-                )
 
             if task.cancel_event.is_set():
                 raise asyncio.CancelledError()
@@ -648,6 +651,7 @@ class QueueManager:
                             client, task, downloaded_file.name, img_count
                         )
 
+                    await self.wait_delivery_turn(task.chat_id, task.batch_id, task.cancel_event)
                     await self._wait_for_active_chat_batch(task.chat_id, task.batch_id, task.cancel_event)
                     task.status = "Uploading Media"
 
@@ -1002,6 +1006,10 @@ class QueueManager:
                 chunk_dir.mkdir(parents=True, exist_ok=True)
                 downloaded_items = []
                 active_dls = {}
+                active_ups = getattr(batch, "_live_active_ups", None)
+                if active_ups is None:
+                    active_ups = {}
+                    batch._live_active_ups = active_ups
                 batch._live_active_dls = active_dls
                 dl_semaphore = self.semaphore
                 dl_lock = asyncio.Lock()
@@ -1161,19 +1169,23 @@ class QueueManager:
                                         nonlocal current_up_info
                                         now = time.time()
                                         elapsed = now - start_up_time
+                                        sp = 0.0
                                         sp_str = "N/A"
                                         if elapsed > 0 and curr > 0:
                                             sp = curr / elapsed
                                             sp_str = f"{format_size(int(sp))}/s"
-                                        current_up_info = {
+                                        up_entry = {
                                             "file_name": sub_part.name,
                                             "current": curr,
                                             "total": tot,
                                             "speed_str": sp_str,
+                                            "speed_bps": int(sp),
                                             "album_num": chunk_idx + 1,
                                             "count": len(chunk_urls),
                                             "status": f"Relaying to Dump [{global_idx}/{total_files}]"
                                         }
+                                        active_ups[sub_part.name] = up_entry
+                                        current_up_info = up_entry
                                         await refresh_dashboard()
 
                                     dump_info = await upload_single_to_dump(
@@ -1184,14 +1196,15 @@ class QueueManager:
                                         custom_thumb=user_settings.get("custom_thumb"),
                                         progress_callback=dump_progress
                                     )
-                                    current_up_info = None
                                     async with dl_lock:
                                         downloaded_items.append((dump_info, part_caption, item_idx))
                                 except Exception as dump_err:
-                                    current_up_info = None
                                     logger.warning(f"Dump relay failed for {sub_part.name} ({dump_err}), keeping local file...")
                                     async with dl_lock:
                                         downloaded_items.append((sub_part, part_caption, item_idx))
+                                finally:
+                                    active_ups.pop(sub_part.name, None)
+                                    current_up_info = next(iter(active_ups.values()), None)
                             else:
                                 # Option A: Keep local file for double-buffered album batching
                                 async with dl_lock:

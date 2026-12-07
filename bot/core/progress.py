@@ -186,17 +186,14 @@ async def send_live_draft(
 
 
 async def clear_live_draft(client, chat_id: int, draft_id: int):
-    """Clears an active draft bubble upon pipeline completion."""
-    if not isinstance(chat_id, int) or chat_id <= 0:
-        return
-    if chat_id in _DRAFT_UNSUPPORTED_CHATS or not hasattr(client, "send_message_draft"):
-        return
+    """Clears cached draft state upon pipeline completion.
+
+    Telegram automatically dismisses live message drafts when the bot sends a final
+    message/album or after a short timeout; sending empty text (``""``) triggers
+    Kurigram's ``"Thinking..."`` placeholder, so we intentionally avoid it.
+    """
     draft_key = f"{chat_id}:{draft_id}"
     _LAST_DRAFT_TEXT.pop(draft_key, None)
-    try:
-        await client.send_message_draft(chat_id=chat_id, draft_id=draft_id, text="")
-    except Exception:
-        pass
 
 
 def _get_msg_lock(chat_id: int, message_id: int) -> asyncio.Lock:
@@ -649,6 +646,23 @@ def render_chat_draft_text(
     for b in active_batches:
         total_items += getattr(b, "total_count", 0)
         done_items += getattr(b, "done_count", 0) + getattr(b, "failed_count", 0) + getattr(b, "cancelled_count", 0)
+        live_up = getattr(b, "_live_active_ups", None) or {}
+        for item in list(live_up.values())[:2]:
+            fn = item.get("file_name", "Media")
+            if len(fn) > 26:
+                fn = fn[:23] + "..."
+            cb = item.get("current", 0) or 0
+            tb = item.get("total", 0) or 0
+            sp = item.get("speed_str", "N/A")
+            sp_bps = item.get("speed_bps", 0) or 0
+            if sp_bps > 0:
+                total_speed += int(sp_bps)
+            if tb > 0:
+                bar = generate_bar(cb, tb, length=8)
+                active_lines.append(f"• 📤 <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp}")
+            else:
+                active_lines.append(f"• 📤 <code>{html.escape(fn)}</code> — <i>{sp}</i>")
+
         live_dl = getattr(b, "_live_active_dls", None) or {}
         for item in list(live_dl.values())[:3]:
             fn = item.get("file_name", "Media")
@@ -659,9 +673,9 @@ def render_chat_draft_text(
             sp = item.get("speed_str", "N/A")
             if tb > 0:
                 bar = generate_bar(cb, tb, length=8)
-                active_lines.append(f"• <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp}")
+                active_lines.append(f"• 📥 <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp}")
             else:
-                active_lines.append(f"• <code>{html.escape(fn)}</code> — <i>{sp}</i>")
+                active_lines.append(f"• 📥 <code>{html.escape(fn)}</code> — <i>{sp}</i>")
 
     for t in chat_tasks:
         if t.status not in ("Done", "Failed", "Cancelled"):
@@ -676,11 +690,12 @@ def render_chat_draft_text(
                 cb = getattr(t, "current_bytes", 0) or 0
                 tb = getattr(t, "total_bytes", 0) or 0
                 sp_s = f"{format_size(int(sp_v))}/s" if sp_v > 0 else t.status
+                icon = "📤" if "Upload" in (t.status or "") else "📥"
                 if tb > 0 and cb > 0:
                     bar = generate_bar(cb, tb, length=8)
-                    active_lines.append(f"• <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp_s}")
+                    active_lines.append(f"• {icon} <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp_s}")
                 else:
-                    active_lines.append(f"• <code>{html.escape(fn)}</code> — <i>{t.status}</i>")
+                    active_lines.append(f"• {icon} <code>{html.escape(fn)}</code> — <i>{t.status}</i>")
         else:
             total_items += 1
             done_items += 1
