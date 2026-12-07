@@ -18,7 +18,6 @@ from bot.config import (
 )
 from bot.core.cleaner import clean_temp_directories
 from bot.core.aria2_manager import aria2_manager
-from bot.core.parallel_upload import apply_parallel_upload_patch
 from bot.core.telegram_manager import TelegramManager, _filter_supported_client_kwargs, _disabled_link_preview
 from bot.core.queue_manager import queue_manager
 from bot.database import init_db, set_dump_channel, get_dump_channel
@@ -140,9 +139,6 @@ async def run_app(dump_cli=None):
 
     logger.info("Cleaning leftover temporary files...")
     clean_temp_directories()
-
-    # Enable multi-session parallel chunk uploads (10-29 MB/s throughput)
-    apply_parallel_upload_patch()
 
     # Start persistent aria2c RPC daemon (aioaria2) if aria2c is installed
     await aria2_manager.ensure_started()

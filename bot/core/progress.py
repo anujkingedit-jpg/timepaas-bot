@@ -31,169 +31,9 @@ from bot.config import PROGRESS_UPDATE_INTERVAL
 
 logger = logging.getLogger(__name__)
 
-# Track last edit timestamp, concurrency lock, per-chat FloodWait cooldown & text-diff cache
+# Track last edit timestamp and concurrency lock per message to prevent Telegram FloodWait
 _LAST_UPDATE_TIMES = {}
 _MESSAGE_LOCKS = {}
-_CHAT_FLOOD_UNTIL: dict[int, float] = {}
-_CHAT_LAST_EDIT_TIME: dict[int, float] = {}
-_LAST_MESSAGE_TEXT: dict[str, str] = {}
-_LAST_DRAFT_TEXT: dict[str, str] = {}
-_LAST_DRAFT_TIME: dict[int, float] = {}
-_DRAFT_UNSUPPORTED_CHATS: set[int] = set()
-
-# Minimum global spacing between non-draft editMessageText calls inside the same chat
-_CHAT_GLOBAL_EDIT_GAP = 1.5
-# Minimum interval between send_message_draft updates per chat
-_DRAFT_MIN_INTERVAL = 4.5
-
-
-def is_chat_flood_limited(chat_id: int) -> bool:
-    """Returns True if chat_id is currently under an active FloodWait cooldown."""
-    return time.time() < _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
-
-
-def register_chat_flood_wait(chat_id: int, wait_seconds: float):
-    """Records a non-blocking chat-wide FloodWait cooldown window."""
-    until = time.time() + max(1.0, float(wait_seconds)) + 2.0
-    prev = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
-    if until > prev:
-        _CHAT_FLOOD_UNTIL[chat_id] = until
-
-
-def _markup_sig(reply_markup) -> str:
-    if reply_markup is None:
-        return ""
-    try:
-        rows = getattr(reply_markup, "inline_keyboard", None) or []
-        return "|".join(
-            ",".join(f"{b.text}:{getattr(b, 'callback_data', '')}" for b in row)
-            for row in rows
-        )
-    except Exception:
-        return repr(reply_markup)
-
-
-async def safe_edit_status_text(
-    client,
-    chat_id: int,
-    message_id: int,
-    text: str,
-    reply_markup=None,
-    force: bool = False,
-) -> bool:
-    """
-    FloodWait Shielded message editor for progress/status messages:
-    1. Per-chat FloodWait cooldown -> instantly skips without blocking downloads/uploads.
-    2. Per-chat global edit pacer -> enforces minimum gap across all tasks in the same chat.
-    3. Text-diff guard -> skips identical payloads before hitting Telegram API.
-    """
-    if not message_id:
-        return False
-
-    now = time.time()
-    if is_chat_flood_limited(chat_id):
-        return False
-
-    msg_key = f"{chat_id}:{message_id}"
-    payload_sig = f"{text}\n__MK__{_markup_sig(reply_markup)}"
-    if _LAST_MESSAGE_TEXT.get(msg_key) == payload_sig:
-        return False
-
-    min_chat_gap = 0.8 if force else _CHAT_GLOBAL_EDIT_GAP
-    if now - _CHAT_LAST_EDIT_TIME.get(chat_id, 0.0) < min_chat_gap:
-        return False
-
-    _CHAT_LAST_EDIT_TIME[chat_id] = now
-
-    try:
-        edit_kwargs = dict(
-            chat_id=chat_id,
-            message_id=message_id,
-            text=text,
-            reply_markup=reply_markup,
-        )
-        if HTML_PARSE_MODE:
-            edit_kwargs["parse_mode"] = HTML_PARSE_MODE
-        await client.edit_message_text(**edit_kwargs)
-        _LAST_MESSAGE_TEXT[msg_key] = payload_sig
-        return True
-    except MessageNotModified:
-        _LAST_MESSAGE_TEXT[msg_key] = payload_sig
-        return False
-    except (FloodWait, FloodPremiumWait) as e:
-        wait_s = float(getattr(e, "value", 5) or 5)
-        logger.warning(f"FloodWait Shield triggered on chat {chat_id} (msg {message_id}): cooling down {wait_s:.0f}s (non-blocking)")
-        register_chat_flood_wait(chat_id, wait_s)
-        _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s + 2.0
-        return False
-    except Exception as e:
-        logger.debug(f"safe_edit_status_text skipped ({chat_id}:{message_id}): {e}")
-        return False
-
-
-async def send_live_draft(
-    client,
-    chat_id: int,
-    draft_id: int,
-    text: str,
-    force: bool = False,
-) -> bool:
-    """
-    Streams live progress via Bot API 9.3/9.5 send_message_draft (zero editMessageText spam).
-    Protected by FloodWait Shield, interval throttle, and text-diff guard.
-    Returns False if unsupported or throttled so callers can safely skip or fall back to milestones.
-    """
-    if not isinstance(chat_id, int) or chat_id <= 0:
-        return False
-    if chat_id in _DRAFT_UNSUPPORTED_CHATS or not hasattr(client, "send_message_draft"):
-        return False
-    if is_chat_flood_limited(chat_id):
-        return False
-
-    now = time.time()
-    min_gap = 1.5 if force else _DRAFT_MIN_INTERVAL
-    if now - _LAST_DRAFT_TIME.get(chat_id, 0.0) < min_gap:
-        return True  # Still supported, just throttled cleanly
-
-    draft_key = f"{chat_id}:{draft_id}"
-    if not force and _LAST_DRAFT_TEXT.get(draft_key) == text:
-        return True
-
-    _LAST_DRAFT_TIME[chat_id] = now
-    try:
-        kwargs = dict(
-            chat_id=chat_id,
-            draft_id=draft_id,
-            text=text,
-            can_stop=True,
-        )
-        if HTML_PARSE_MODE:
-            kwargs["parse_mode"] = HTML_PARSE_MODE
-        await client.send_message_draft(**kwargs)
-        _LAST_DRAFT_TEXT[draft_key] = text
-        return True
-    except (FloodWait, FloodPremiumWait) as e:
-        wait_s = float(getattr(e, "value", 5) or 5)
-        logger.warning(f"FloodWait in send_live_draft on chat {chat_id}: cooling down {wait_s:.0f}s (non-blocking)")
-        register_chat_flood_wait(chat_id, wait_s)
-        return False
-    except Exception as e:
-        err_l = str(e).lower()
-        if any(k in err_l for k in ("method", "not implemented", "invalid", "unsupported", "draft", "bad request")):
-            logger.debug(f"Disabling send_message_draft for chat {chat_id} ({e}); falling back to milestone edits.")
-            _DRAFT_UNSUPPORTED_CHATS.add(chat_id)
-        return False
-
-
-async def clear_live_draft(client, chat_id: int, draft_id: int):
-    """Clears cached draft state upon pipeline completion.
-
-    Telegram automatically dismisses live message drafts when the bot sends a final
-    message/album or after a short timeout; sending empty text (``""``) triggers
-    Kurigram's ``"Thinking..."`` placeholder, so we intentionally avoid it.
-    """
-    draft_key = f"{chat_id}:{draft_id}"
-    _LAST_DRAFT_TEXT.pop(draft_key, None)
 
 
 def _get_msg_lock(chat_id: int, message_id: int) -> asyncio.Lock:
@@ -313,12 +153,9 @@ async def update_status_message(
     """
     msg_key = f"{chat_id}:{message_id}"
     async with _get_msg_lock(chat_id, message_id):
-        if is_chat_flood_limited(chat_id):
-            return
-
         now = time.time()
         last_time = _LAST_UPDATE_TIMES.get(msg_key, 0)
-        min_interval = 1.5 if force else PROGRESS_UPDATE_INTERVAL
+        min_interval = 1.0 if force else PROGRESS_UPDATE_INTERVAL
 
         if now - last_time < min_interval:
             return
@@ -374,14 +211,28 @@ async def update_status_message(
         buttons.append([InlineKeyboardButton("🛑 Cancel Task", callback_data=f"cancel:{task_id}")])
         reply_markup = InlineKeyboardMarkup(buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-        await safe_edit_status_text(
-            client=client,
-            chat_id=chat_id,
-            message_id=message_id,
-            text=text,
-            reply_markup=reply_markup,
-            force=force,
-        )
+        for attempt in range(3):
+            try:
+                edit_kwargs = dict(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_markup=reply_markup
+                )
+                if HTML_PARSE_MODE:
+                    edit_kwargs["parse_mode"] = HTML_PARSE_MODE
+                await client.edit_message_text(**edit_kwargs)
+                break
+            except MessageNotModified:
+                break
+            except (FloodWait, FloodPremiumWait) as e:
+                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
+                logger.warning(f"FloodWait received for msg {message_id}: sleeping for {wait_s}s")
+                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
+                await asyncio.sleep(wait_s)
+            except Exception as e:
+                logger.debug(f"Failed to edit status message for {task_id}: {e}")
+                break
 
 
 async def update_album_pipeline_dashboard(
@@ -406,9 +257,6 @@ async def update_album_pipeline_dashboard(
 
     msg_key = f"{chat_id}:{message_id}"
     async with _get_msg_lock(chat_id, message_id):
-        if is_chat_flood_limited(chat_id):
-            return
-
         now = time.time()
         last_time = _LAST_UPDATE_TIMES.get(msg_key, 0)
         min_interval = 2.0 if force else PROGRESS_UPDATE_INTERVAL
@@ -520,14 +368,28 @@ async def update_album_pipeline_dashboard(
         ]
         reply_markup = InlineKeyboardMarkup(alb_buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-        await safe_edit_status_text(
-            client=client,
-            chat_id=chat_id,
-            message_id=message_id,
-            text=text,
-            reply_markup=reply_markup,
-            force=force,
-        )
+        for attempt in range(3):
+            try:
+                edit_kwargs = dict(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_markup=reply_markup
+                )
+                if HTML_PARSE_MODE:
+                    edit_kwargs["parse_mode"] = HTML_PARSE_MODE
+                await client.edit_message_text(**edit_kwargs)
+                break
+            except MessageNotModified:
+                break
+            except (FloodWait, FloodPremiumWait) as e:
+                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
+                logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {wait_s}s")
+                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
+                await asyncio.sleep(wait_s)
+            except Exception as e:
+                logger.debug(f"Failed to edit album dashboard for {batch_id}: {e}")
+                break
 
 
 def render_global_status_text(
@@ -624,94 +486,3 @@ def render_global_status_text(
 
     markup = InlineKeyboardMarkup(buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
     return text, markup
-
-
-def render_chat_draft_text(
-    chat_tasks: list,
-    active_batches: list,
-    aria2_speed_bps: int = 0,
-) -> str:
-    """
-    Renders a compact, live streaming draft summary for Bot API 9.3/9.5 send_message_draft.
-    Keeps classic <blockquote> + generate_bar styling while avoiding editMessageText spam.
-    """
-    from bot.core.cleaner import get_free_disk_gb
-
-    total_items = 0
-    done_items = 0
-    total_posts = len(active_batches)
-    active_lines = []
-    total_speed = aria2_speed_bps
-
-    for b in active_batches:
-        total_items += getattr(b, "total_count", 0)
-        done_items += getattr(b, "done_count", 0) + getattr(b, "failed_count", 0) + getattr(b, "cancelled_count", 0)
-        live_up = getattr(b, "_live_active_ups", None) or {}
-        for item in list(live_up.values())[:2]:
-            fn = item.get("file_name", "Media")
-            if len(fn) > 26:
-                fn = fn[:23] + "..."
-            cb = item.get("current", 0) or 0
-            tb = item.get("total", 0) or 0
-            sp = item.get("speed_str", "N/A")
-            sp_bps = item.get("speed_bps", 0) or 0
-            if sp_bps > 0:
-                total_speed += int(sp_bps)
-            if tb > 0:
-                bar = generate_bar(cb, tb, length=8)
-                active_lines.append(f"• 📤 <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp}")
-            else:
-                active_lines.append(f"• 📤 <code>{html.escape(fn)}</code> — <i>{sp}</i>")
-
-        live_dl = getattr(b, "_live_active_dls", None) or {}
-        for item in list(live_dl.values())[:3]:
-            fn = item.get("file_name", "Media")
-            if len(fn) > 26:
-                fn = fn[:23] + "..."
-            cb = item.get("current", 0) or 0
-            tb = item.get("total", 0) or 0
-            sp = item.get("speed_str", "N/A")
-            if tb > 0:
-                bar = generate_bar(cb, tb, length=8)
-                active_lines.append(f"• 📥 <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp}")
-            else:
-                active_lines.append(f"• 📥 <code>{html.escape(fn)}</code> — <i>{sp}</i>")
-
-    for t in chat_tasks:
-        if t.status not in ("Done", "Failed", "Cancelled"):
-            total_items += 1
-            sp_v = getattr(t, "speed_bps", 0) or 0
-            if sp_v > 0:
-                total_speed += int(sp_v)
-            if len(active_lines) < 4:
-                fn = getattr(t, "file_name", "") or t.url.split("/")[-1][:26] or t.id[:8]
-                if len(fn) > 26:
-                    fn = fn[:23] + "..."
-                cb = getattr(t, "current_bytes", 0) or 0
-                tb = getattr(t, "total_bytes", 0) or 0
-                sp_s = f"{format_size(int(sp_v))}/s" if sp_v > 0 else t.status
-                icon = "📤" if "Upload" in (t.status or "") else "📥"
-                if tb > 0 and cb > 0:
-                    bar = generate_bar(cb, tb, length=8)
-                    active_lines.append(f"• {icon} <code>{html.escape(fn)}</code>\n  └ <code>{bar}</code> ⚡ {sp_s}")
-                else:
-                    active_lines.append(f"• {icon} <code>{html.escape(fn)}</code> — <i>{t.status}</i>")
-        else:
-            total_items += 1
-            done_items += 1
-
-    pct = (done_items / total_items * 100.0) if total_items > 0 else 0.0
-    overall_bar = generate_bar(done_items, max(1, total_items), length=10)
-    free_gb = get_free_disk_gb()
-    sp_badge = f" • ⚡ <b>{format_size(int(total_speed))}/s</b>" if total_speed > 0 else ""
-
-    body = "\n".join(active_lines[:4]) if active_lines else "⏳ <i>Processing queue...</i>"
-    return (
-        f"<blockquote>"
-        f"⚡ <b>TIMEPASS LIVE PIPELINE</b> • <b>{done_items}/{total_items}</b> ({pct:.0f}%)\n"
-        f"📊 <code>{overall_bar}</code>\n"
-        f"📦 <b>Posts Active:</b> {total_posts}{sp_badge} • 💾 <b>{free_gb:.1f} GB Free</b>\n\n"
-        f"{body}\n\n"
-        f"<i>Send /status anytime for full queue details</i>"
-        f"</blockquote>"
-    )
