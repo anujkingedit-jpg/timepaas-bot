@@ -5,12 +5,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 from bot.core.progress import (
     FloodWait,
+    _CHAT_FLOOD_STRIKES,
     _CHAT_FLOOD_UNTIL,
     _CHAT_LAST_EDIT_TIME,
+    _CHAT_LAST_STRIKE_AT,
+    _CHAT_RECOVERY_UNTIL,
     _LAST_MESSAGE_TEXT,
     _LAST_UPDATE_TIMES,
     clear_message_tracking,
     is_chat_flood_limited,
+    is_chat_in_recovery,
     register_chat_flood_wait,
     safe_edit_status_text,
     safe_reply_text,
@@ -20,9 +24,12 @@ from bot.core.progress import (
 
 class FloodWaitShieldTests(unittest.TestCase):
     def setUp(self):
-        self.chat_ids = [991001, 991002, 991003, 991004]
+        self.chat_ids = [991001, 991002, 991003, 991004, 991005]
         for cid in self.chat_ids:
             _CHAT_FLOOD_UNTIL.pop(cid, None)
+            _CHAT_FLOOD_STRIKES.pop(cid, None)
+            _CHAT_LAST_STRIKE_AT.pop(cid, None)
+            _CHAT_RECOVERY_UNTIL.pop(cid, None)
             _CHAT_LAST_EDIT_TIME.pop(cid, None)
             clear_message_tracking(cid, 10)
             clear_message_tracking(cid, 11)
@@ -126,6 +133,38 @@ class FloodWaitShieldTests(unittest.TestCase):
             res = await safe_reply_text(msg_obj, "<blockquote>Queued</blockquote>", min_gap=0.0)
             self.assertIs(res, sent_mock)
             self.assertEqual(calls, 2)
+
+        asyncio.run(run_test())
+
+    def test_escalating_safety_buffer_and_post_release_recovery_mode(self):
+        async def run_test():
+            cid = 991005
+
+            # Strike 1 on FloodWait(20) adds >=5s extra breathing buffer + activates 90s recovery
+            wait_1 = register_chat_flood_wait(cid, 20)
+            self.assertGreaterEqual(wait_1, 25.5)
+            self.assertTrue(is_chat_in_recovery(cid))
+
+            # Simulate cooldown expiring later -> Strike 2 escalates buffer (+40% = 8s+)
+            _CHAT_FLOOD_UNTIL[cid] = time.time() - 1.0
+            wait_2 = register_chat_flood_wait(cid, 20)
+            self.assertGreaterEqual(wait_2, 28.5)
+            self.assertGreater(wait_2, wait_1)
+
+            # Once cooldown releases, Recovery Mode slows card edits (6.0s min interval even after 2.5s)
+            _CHAT_FLOOD_UNTIL.pop(cid, None)
+            client = MagicMock()
+            client.edit_message_text = AsyncMock(return_value=True)
+
+            ok1 = await safe_edit_status_text(client, cid, 10, "<b>Recovery Edit 1</b>", force=False)
+            self.assertTrue(ok1)
+
+            # Simulate 2.5s passing (normally >2.0s would pass, but Recovery Mode enforces 6.0s!)
+            _CHAT_LAST_EDIT_TIME[cid] = time.time() - 2.5
+            _LAST_UPDATE_TIMES[f"{cid}:11"] = time.time() - 5.0
+            ok2 = await safe_edit_status_text(client, cid, 11, "<b>Recovery Edit 2</b>", force=False)
+            self.assertFalse(ok2)
+            self.assertEqual(client.edit_message_text.call_count, 1)
 
         asyncio.run(run_test())
 

@@ -2,6 +2,7 @@ import time
 import asyncio
 import html
 import logging
+import random
 import weakref
 try:
     from pyrogram import enums
@@ -32,9 +33,12 @@ from bot.config import PROGRESS_UPDATE_INTERVAL
 
 logger = logging.getLogger(__name__)
 
-# Track last edit timestamp, per-chat FloodWait cooldown, and text-diff cache to prevent Telegram FloodWait
+# Track last edit timestamp, per-chat FloodWait cooldown, recovery slow-mode, and text-diff cache
 _LAST_UPDATE_TIMES: dict[str, float] = {}
 _CHAT_FLOOD_UNTIL: dict[int, float] = {}
+_CHAT_FLOOD_STRIKES: dict[int, int] = {}
+_CHAT_LAST_STRIKE_AT: dict[int, float] = {}
+_CHAT_RECOVERY_UNTIL: dict[int, float] = {}
 _CHAT_LAST_EDIT_TIME: dict[int, float] = {}
 _CHAT_LAST_API_TIME: dict[int, float] = {}
 _LAST_MESSAGE_TEXT: dict[str, str] = {}
@@ -72,14 +76,48 @@ def _get_chat_api_lock(chat_id: int) -> asyncio.Lock:
     return loop_map[chat_id]
 
 
-def register_chat_flood_wait(chat_id: int, wait_seconds: float):
-    """Records a non-blocking per-chat FloodWait cooldown across all concurrent workers."""
+def register_chat_flood_wait(chat_id: int, wait_seconds: float) -> float:
+    """
+    Records a per-chat FloodWait cooldown with an escalating safety buffer + jitter
+    and enables a 90s post-release Recovery Mode so the bot ramps back gently instead
+    of immediately re-triggering Telegram's FloodWait escalation.
+    Returns total cooldown seconds scheduled from now.
+    """
     if not chat_id:
-        return
-    until = time.time() + max(1.0, float(wait_seconds)) + 1.5
-    prev = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
-    if until > prev:
+        return 0.0
+    now = time.time()
+    raw_wait = max(0.0, float(wait_seconds or 0.0))
+
+    last_strike = _CHAT_LAST_STRIKE_AT.get(chat_id, 0.0)
+    if now - last_strike > 300.0:
+        _CHAT_FLOOD_STRIKES[chat_id] = 0
+
+    prev_until = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
+    # Debounce simultaneous worker hits within 3s so 1 burst counts as 1 strike
+    if now >= prev_until - 1.0 or (now - last_strike) > 3.0:
+        strikes = min(5, _CHAT_FLOOD_STRIKES.get(chat_id, 0) + 1)
+        _CHAT_FLOOD_STRIKES[chat_id] = strikes
+        _CHAT_LAST_STRIKE_AT[chat_id] = now
+    else:
+        strikes = max(1, _CHAT_FLOOD_STRIKES.get(chat_id, 1))
+
+    if raw_wait > 0.0:
+        # Escalating post-FloodWait breathing buffer (+25%..+85%, min 5s, max 45s) + jitter
+        extra_buffer = min(45.0, max(5.0, raw_wait * (0.25 + 0.15 * (strikes - 1))))
+        jitter = random.uniform(0.5, 2.0)
+    else:
+        extra_buffer = 0.8
+        jitter = 0.2
+
+    total_wait = raw_wait + extra_buffer + jitter
+    until = now + total_wait
+    if until > prev_until:
         _CHAT_FLOOD_UNTIL[chat_id] = until
+
+    # Keep gentle slow-mode active for 90s AFTER FloodWait clears
+    rec_until = max(_CHAT_RECOVERY_UNTIL.get(chat_id, 0.0), until + 90.0)
+    _CHAT_RECOVERY_UNTIL[chat_id] = rec_until
+    return total_wait
 
 
 def is_chat_flood_limited(chat_id: int) -> bool:
@@ -89,6 +127,18 @@ def is_chat_flood_limited(chat_id: int) -> bool:
         return False
     if time.time() >= until:
         _CHAT_FLOOD_UNTIL.pop(chat_id, None)
+        return False
+    return True
+
+
+def is_chat_in_recovery(chat_id: int) -> bool:
+    """Returns True during the 90s post-FloodWait recovery slow-down window."""
+    until = _CHAT_RECOVERY_UNTIL.get(chat_id, 0.0)
+    if until <= 0.0:
+        return False
+    if time.time() >= until:
+        _CHAT_RECOVERY_UNTIL.pop(chat_id, None)
+        _CHAT_FLOOD_STRIKES.pop(chat_id, None)
         return False
     return True
 
@@ -112,28 +162,38 @@ def clear_message_tracking(chat_id: int, message_id: int):
 
 async def wait_for_chat_flood_cooldown(chat_id: int, min_gap: float = 0.0):
     """
-    Waits out any active FloodWait cooldown on chat_id and optionally spaces
-    back-to-back send/delivery API calls so parallel workers don't stack FloodWaits.
+    Waits out any active FloodWait + safety buffer cooldown on chat_id and enforces
+    post-release Recovery Slow-Mode spacing so workers don't immediately re-trigger FloodWait.
     """
     if not chat_id:
         return
     async with _get_chat_api_lock(chat_id):
         now = time.time()
         flood_until = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
+        woke_from_flood = False
         if flood_until > now:
             sleep_for = flood_until - now
-            logger.info(f"FloodWait Shield: waiting {sleep_for:.1f}s for chat {chat_id} cooldown...")
+            logger.info(f"FloodWait Shield: waiting {sleep_for:.1f}s (incl. safety buffer) on chat {chat_id}...")
             await asyncio.sleep(sleep_for)
             _CHAT_FLOOD_UNTIL.pop(chat_id, None)
             now = time.time()
+            _CHAT_LAST_API_TIME[chat_id] = now
+            woke_from_flood = True
         elif flood_until > 0.0:
             _CHAT_FLOOD_UNTIL.pop(chat_id, None)
 
-        if min_gap > 0.0:
+        effective_gap = min_gap
+        if is_chat_in_recovery(chat_id):
+            # After a FloodWait releases, gently pace outgoing chat calls (~3.0s+ jitter)
+            effective_gap = max(min_gap, 3.0) + random.uniform(0.3, 1.0)
+
+        if effective_gap > 0.0 and not woke_from_flood:
             last_api = _CHAT_LAST_API_TIME.get(chat_id, 0.0)
             elapsed = now - last_api
-            if elapsed < min_gap:
-                await asyncio.sleep(min_gap - elapsed)
+            if elapsed < effective_gap:
+                await asyncio.sleep(effective_gap - elapsed)
+            _CHAT_LAST_API_TIME[chat_id] = time.time()
+        elif effective_gap > 0.0:
             _CHAT_LAST_API_TIME[chat_id] = time.time()
 
 
@@ -160,12 +220,17 @@ async def safe_edit_status_text(
             return False
 
         now = time.time()
+        in_recovery = is_chat_in_recovery(chat_id)
         last_time = _LAST_UPDATE_TIMES.get(msg_key, 0.0)
         min_msg_interval = 1.5 if force else PROGRESS_UPDATE_INTERVAL
+        if in_recovery:
+            min_msg_interval = max(min_msg_interval, 3.0 if force else 6.0)
         if now - last_time < min_msg_interval:
             return False
 
         min_chat_interval = 0.8 if force else 2.0
+        if in_recovery:
+            min_chat_interval = 3.0 if force else 6.0
         last_chat_edit = _CHAT_LAST_EDIT_TIME.get(chat_id, 0.0)
         if now - last_chat_edit < min_chat_interval:
             return False
@@ -203,13 +268,13 @@ async def safe_edit_status_text(
             _LAST_MESSAGE_TEXT[msg_key] = payload_sig
             return False
         except (FloodWait, FloodPremiumWait) as e:
-            wait_s = float(getattr(e, "value", 5) or 5)
+            raw_wait = float(getattr(e, "value", 5) or 5)
+            total_wait = register_chat_flood_wait(chat_id, raw_wait)
             logger.warning(
                 f"FloodWait Shield triggered on chat {chat_id} (msg {message_id}): "
-                f"skipping edits for {wait_s:.0f}s (non-blocking)"
+                f"skipping edits for {total_wait:.1f}s (incl. buffer, non-blocking)"
             )
-            register_chat_flood_wait(chat_id, wait_s)
-            _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s + 2.0
+            _LAST_UPDATE_TIMES[msg_key] = time.time() + total_wait
             return False
         except Exception as e:
             logger.debug(f"safe_edit_status_text skipped ({chat_id}:{message_id}): {e}")
@@ -228,11 +293,11 @@ async def safe_reply_text(message, text: str, reply_markup=None, min_gap: float 
         try:
             return await message.reply_text(text, **kwargs)
         except (FloodWait, FloodPremiumWait) as fw:
-            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-            logger.warning(f"FloodWait in reply_text (chat {chat_id}): backing off {wait_s}s (attempt {attempt}/3)")
-            if chat_id:
-                register_chat_flood_wait(chat_id, wait_s)
-            await asyncio.sleep(wait_s)
+            raw_wait = float(getattr(fw, "value", 5) or 0)
+            total_wait = register_chat_flood_wait(chat_id, raw_wait) if chat_id else (raw_wait + 1.0)
+            logger.warning(f"FloodWait in reply_text (chat {chat_id}): backing off {total_wait:.1f}s (attempt {attempt}/3)")
+            if not chat_id:
+                await asyncio.sleep(total_wait)
         except Exception as e:
             logger.debug(f"safe_reply_text failed on chat {chat_id}: {e}")
             return None
@@ -257,11 +322,11 @@ async def safe_delete_messages(client, chat_id: int, message_ids, min_gap: float
             await client.delete_messages(chat_id=chat_id, message_ids=message_ids)
             return True
         except (FloodWait, FloodPremiumWait) as fw:
-            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-            logger.warning(f"FloodWait in delete_messages (chat {chat_id}): sleeping {wait_s}s (attempt {attempt}/2)")
-            if chat_id:
-                register_chat_flood_wait(chat_id, wait_s)
-            await asyncio.sleep(wait_s)
+            raw_wait = float(getattr(fw, "value", 5) or 0)
+            total_wait = register_chat_flood_wait(chat_id, raw_wait) if chat_id else (raw_wait + 1.0)
+            logger.warning(f"FloodWait in delete_messages (chat {chat_id}): backing off {total_wait:.1f}s (attempt {attempt}/2)")
+            if not chat_id:
+                await asyncio.sleep(total_wait)
         except Exception as e:
             logger.debug(f"safe_delete_messages skipped ({chat_id}): {e}")
             return False

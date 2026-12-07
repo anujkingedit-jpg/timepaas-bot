@@ -682,10 +682,9 @@ class QueueManager:
                         )
                         break  # Success
                     except (FloodWait, FloodPremiumWait) as fw:
-                        wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-                        register_chat_flood_wait(task.chat_id, wait_s)
-                        logger.warning(f"FloodWait updating task status ({task.id}): sleeping {wait_s}s")
-                        await asyncio.sleep(wait_s)
+                        raw_wait = float(getattr(fw, "value", 5) or 5)
+                        total_wait = register_chat_flood_wait(task.chat_id, raw_wait)
+                        logger.warning(f"FloodWait updating task status ({task.id}): cooling down {total_wait:.1f}s")
                     except (MessageNotModified, Exception) as e:
                         logger.debug(f"Could not update final task status for {task.id}: {e}")
                         break
@@ -1133,9 +1132,8 @@ class QueueManager:
                             )
                             break
                         except (FloodWait, FloodPremiumWait) as fw:
-                            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-                            register_chat_flood_wait(batch.chat_id, wait_s)
-                            await asyncio.sleep(wait_s)
+                            raw_wait = float(getattr(fw, "value", 5) or 5)
+                            register_chat_flood_wait(batch.chat_id, raw_wait)
                         except Exception:
                             break
                 else:
@@ -1202,10 +1200,9 @@ class QueueManager:
                     await client.send_message(**send_kwargs)
                     break
                 except (FloodWait, FloodPremiumWait) as fw:
-                    wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-                    register_chat_flood_wait(batch.chat_id, wait_s)
-                    logger.warning(f"FloodWait in batch summary send: sleeping {wait_s}s")
-                    await asyncio.sleep(wait_s)
+                    raw_wait = float(getattr(fw, "value", 5) or 5)
+                    total_wait = register_chat_flood_wait(batch.chat_id, raw_wait)
+                    logger.warning(f"FloodWait in batch summary send: cooling down {total_wait:.1f}s")
                 except Exception as e:
                     logger.error(f"Failed to send batch summary chunk for {batch.batch_id}: {e}")
                     break
