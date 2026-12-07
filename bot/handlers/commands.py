@@ -93,7 +93,7 @@ async def status_handler(client: Client, message: Message):
     if not is_authorized(message.from_user.id):
         return
 
-    active_tasks = [t for t in queue_manager.tasks.values() if t.status not in ("Done", "Failed", "Cancelled")]
+    active_tasks = queue_manager.get_status_snapshot()
     aria2_speed = await aria2_manager.get_global_speed()
     text, markup = render_global_status_text(active_tasks, aria2_speed_bps=aria2_speed, page=0)
     await message.reply_text(text, reply_markup=markup)
