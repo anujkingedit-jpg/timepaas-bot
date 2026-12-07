@@ -2,6 +2,7 @@ import time
 import asyncio
 import html
 import logging
+import weakref
 try:
     from pyrogram import enums
     from pyrogram.errors import FloodWait, MessageNotModified
@@ -31,17 +32,240 @@ from bot.config import PROGRESS_UPDATE_INTERVAL
 
 logger = logging.getLogger(__name__)
 
-# Track last edit timestamp and concurrency lock per message to prevent Telegram FloodWait
-_LAST_UPDATE_TIMES = {}
-_MESSAGE_LOCKS = {}
+# Track last edit timestamp, per-chat FloodWait cooldown, and text-diff cache to prevent Telegram FloodWait
+_LAST_UPDATE_TIMES: dict[str, float] = {}
+_CHAT_FLOOD_UNTIL: dict[int, float] = {}
+_CHAT_LAST_EDIT_TIME: dict[int, float] = {}
+_CHAT_LAST_API_TIME: dict[int, float] = {}
+_LAST_MESSAGE_TEXT: dict[str, str] = {}
+_MESSAGE_LOCKS: dict[str, asyncio.Lock] = {}
+
+_LOOP_MSG_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+_LOOP_API_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_msg_lock(chat_id: int, message_id: int) -> asyncio.Lock:
-    """Returns an async Lock per Telegram message to prevent simultaneous edit_message_text races."""
+    """Returns an async Lock per Telegram message safely scoped to the running event loop."""
     key = f"{chat_id}:{message_id}"
-    if key not in _MESSAGE_LOCKS:
-        _MESSAGE_LOCKS[key] = asyncio.Lock()
-    return _MESSAGE_LOCKS[key]
+    try:
+        loop = asyncio.get_running_loop()
+        loop_map = _LOOP_MSG_LOCKS.setdefault(loop, {})
+        if key not in loop_map:
+            loop_map[key] = asyncio.Lock()
+        return loop_map[key]
+    except RuntimeError:
+        if key not in _MESSAGE_LOCKS:
+            _MESSAGE_LOCKS[key] = asyncio.Lock()
+        return _MESSAGE_LOCKS[key]
+
+
+def _get_chat_api_lock(chat_id: int) -> asyncio.Lock:
+    """Returns a per-chat Lock scoped to the running event loop to pace API bursts."""
+    loop = asyncio.get_running_loop()
+    loop_map = _LOOP_API_LOCKS.setdefault(loop, {})
+    if chat_id not in loop_map:
+        loop_map[chat_id] = asyncio.Lock()
+    return loop_map[chat_id]
+
+
+def register_chat_flood_wait(chat_id: int, wait_seconds: float):
+    """Records a non-blocking per-chat FloodWait cooldown across all concurrent workers."""
+    if not chat_id:
+        return
+    until = time.time() + max(1.0, float(wait_seconds)) + 1.5
+    prev = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
+    if until > prev:
+        _CHAT_FLOOD_UNTIL[chat_id] = until
+
+
+def is_chat_flood_limited(chat_id: int) -> bool:
+    """Returns True while chat_id is cooling down from an active Telegram FloodWait."""
+    until = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
+    if until <= 0.0:
+        return False
+    if time.time() >= until:
+        _CHAT_FLOOD_UNTIL.pop(chat_id, None)
+        return False
+    return True
+
+
+def clear_message_tracking(chat_id: int, message_id: int):
+    """Frees per-message throttle & text-diff entries when a status card is removed."""
+    if not message_id:
+        return
+    key = f"{chat_id}:{message_id}"
+    _LAST_UPDATE_TIMES.pop(key, None)
+    _LAST_MESSAGE_TEXT.pop(key, None)
+    _MESSAGE_LOCKS.pop(key, None)
+    try:
+        loop = asyncio.get_running_loop()
+        loop_map = _LOOP_MSG_LOCKS.get(loop)
+        if loop_map:
+            loop_map.pop(key, None)
+    except RuntimeError:
+        pass
+
+
+async def wait_for_chat_flood_cooldown(chat_id: int, min_gap: float = 0.0):
+    """
+    Waits out any active FloodWait cooldown on chat_id and optionally spaces
+    back-to-back send/delivery API calls so parallel workers don't stack FloodWaits.
+    """
+    if not chat_id:
+        return
+    async with _get_chat_api_lock(chat_id):
+        now = time.time()
+        flood_until = _CHAT_FLOOD_UNTIL.get(chat_id, 0.0)
+        if flood_until > now:
+            sleep_for = flood_until - now
+            logger.info(f"FloodWait Shield: waiting {sleep_for:.1f}s for chat {chat_id} cooldown...")
+            await asyncio.sleep(sleep_for)
+            _CHAT_FLOOD_UNTIL.pop(chat_id, None)
+            now = time.time()
+        elif flood_until > 0.0:
+            _CHAT_FLOOD_UNTIL.pop(chat_id, None)
+
+        if min_gap > 0.0:
+            last_api = _CHAT_LAST_API_TIME.get(chat_id, 0.0)
+            elapsed = now - last_api
+            if elapsed < min_gap:
+                await asyncio.sleep(min_gap - elapsed)
+            _CHAT_LAST_API_TIME[chat_id] = time.time()
+
+
+async def safe_edit_status_text(
+    client,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    reply_markup=None,
+    force: bool = False,
+) -> bool:
+    """
+    Non-blocking FloodWait Shield for status card edits:
+    - Immediately skips while chat_id is cooling down from FloodWait (never freezes tasks)
+    - Enforces both per-message and per-chat minimum edit intervals
+    - Skips duplicate edits via text + button signature diff guard
+    """
+    if not message_id:
+        return False
+
+    msg_key = f"{chat_id}:{message_id}"
+    async with _get_msg_lock(chat_id, message_id):
+        if is_chat_flood_limited(chat_id):
+            return False
+
+        now = time.time()
+        last_time = _LAST_UPDATE_TIMES.get(msg_key, 0.0)
+        min_msg_interval = 1.5 if force else PROGRESS_UPDATE_INTERVAL
+        if now - last_time < min_msg_interval:
+            return False
+
+        min_chat_interval = 0.8 if force else 2.0
+        last_chat_edit = _CHAT_LAST_EDIT_TIME.get(chat_id, 0.0)
+        if now - last_chat_edit < min_chat_interval:
+            return False
+
+        markup_sig = ""
+        if reply_markup is not None and hasattr(reply_markup, "inline_keyboard"):
+            try:
+                markup_sig = "|".join(
+                    getattr(btn, "text", "")
+                    for row in (reply_markup.inline_keyboard or [])
+                    for btn in row
+                )
+            except Exception:
+                markup_sig = ""
+        payload_sig = f"{text}\n::{markup_sig}"
+        if _LAST_MESSAGE_TEXT.get(msg_key) == payload_sig:
+            return False
+
+        _LAST_UPDATE_TIMES[msg_key] = now
+        _CHAT_LAST_EDIT_TIME[chat_id] = now
+
+        try:
+            edit_kwargs = dict(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+            if HTML_PARSE_MODE:
+                edit_kwargs["parse_mode"] = HTML_PARSE_MODE
+            await client.edit_message_text(**edit_kwargs)
+            _LAST_MESSAGE_TEXT[msg_key] = payload_sig
+            return True
+        except MessageNotModified:
+            _LAST_MESSAGE_TEXT[msg_key] = payload_sig
+            return False
+        except (FloodWait, FloodPremiumWait) as e:
+            wait_s = float(getattr(e, "value", 5) or 5)
+            logger.warning(
+                f"FloodWait Shield triggered on chat {chat_id} (msg {message_id}): "
+                f"skipping edits for {wait_s:.0f}s (non-blocking)"
+            )
+            register_chat_flood_wait(chat_id, wait_s)
+            _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s + 2.0
+            return False
+        except Exception as e:
+            logger.debug(f"safe_edit_status_text skipped ({chat_id}:{message_id}): {e}")
+            return False
+
+
+async def safe_reply_text(message, text: str, reply_markup=None, min_gap: float = 0.45):
+    """Replies to a message with per-chat FloodWait cooldown, pacing, and clean retry."""
+    chat_obj = getattr(message, "chat", None)
+    chat_id = getattr(chat_obj, "id", 0) or 0
+    kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+
+    for attempt in range(1, 4):
+        if chat_id:
+            await wait_for_chat_flood_cooldown(chat_id, min_gap=min_gap)
+        try:
+            return await message.reply_text(text, **kwargs)
+        except (FloodWait, FloodPremiumWait) as fw:
+            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+            logger.warning(f"FloodWait in reply_text (chat {chat_id}): backing off {wait_s}s (attempt {attempt}/3)")
+            if chat_id:
+                register_chat_flood_wait(chat_id, wait_s)
+            await asyncio.sleep(wait_s)
+        except Exception as e:
+            logger.debug(f"safe_reply_text failed on chat {chat_id}: {e}")
+            return None
+    return None
+
+
+async def safe_delete_messages(client, chat_id: int, message_ids, min_gap: float = 0.25) -> bool:
+    """Deletes message(s) safely respecting active per-chat FloodWait cooldown."""
+    if not message_ids:
+        return False
+    if isinstance(message_ids, int):
+        clear_message_tracking(chat_id, message_ids)
+    elif isinstance(message_ids, (list, tuple)):
+        for mid in message_ids:
+            if isinstance(mid, int):
+                clear_message_tracking(chat_id, mid)
+
+    for attempt in range(1, 3):
+        if chat_id:
+            await wait_for_chat_flood_cooldown(chat_id, min_gap=min_gap)
+        try:
+            await client.delete_messages(chat_id=chat_id, message_ids=message_ids)
+            return True
+        except (FloodWait, FloodPremiumWait) as fw:
+            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+            logger.warning(f"FloodWait in delete_messages (chat {chat_id}): sleeping {wait_s}s (attempt {attempt}/2)")
+            if chat_id:
+                register_chat_flood_wait(chat_id, wait_s)
+            await asyncio.sleep(wait_s)
+        except Exception as e:
+            logger.debug(f"safe_delete_messages skipped ({chat_id}): {e}")
+            return False
+    return False
 
 
 def format_size(bytes_val: int) -> str:
@@ -151,88 +375,69 @@ async def update_status_message(
     Displays modern, transparent progress layouts tailored for Normal or Album mode.
     Handles Telegram FloodWait exceptions seamlessly.
     """
-    msg_key = f"{chat_id}:{message_id}"
-    async with _get_msg_lock(chat_id, message_id):
-        now = time.time()
-        last_time = _LAST_UPDATE_TIMES.get(msg_key, 0)
-        min_interval = 1.0 if force else PROGRESS_UPDATE_INTERVAL
+    if not message_id:
+        return
 
-        if now - last_time < min_interval:
-            return
+    now = time.time()
+    # Pre-check per-message/chat interval lightly before formatting strings
+    if is_chat_flood_limited(chat_id):
+        return
 
-        _LAST_UPDATE_TIMES[msg_key] = now
+    # Calculate speed, elapsed & ETA
+    speed_str = "0 B/s"
+    eta_str = "00:00"
+    if start_time and current > 0:
+        elapsed = now - start_time
+        if elapsed > 0:
+            speed = current / elapsed
+            speed_str = f"{format_size(int(speed))}/s"
+            if total > current and speed > 0:
+                eta = (total - current) / speed
+                eta_str = format_time(eta)
 
-        # Calculate speed, elapsed & ETA
-        speed_str = "0 B/s"
-        eta_str = "00:00"
-        elapsed_str = "00:00"
-        if start_time and current > 0:
-            elapsed = now - start_time
-            if elapsed > 0:
-                elapsed_str = format_time(elapsed)
-                speed = current / elapsed
-                speed_str = f"{format_size(int(speed))}/s"
-                if total > current and speed > 0:
-                    eta = (total - current) / speed
-                    eta_str = format_time(eta)
+    bar = generate_bar(current, total, length=10)
+    curr_str = format_size(current)
+    total_str = format_size(total) if total > 0 else "Unknown"
 
-        bar = generate_bar(current, total, length=10)
-        curr_str = format_size(current)
-        total_str = format_size(total) if total > 0 else "Unknown"
+    display_name = file_name if len(file_name) <= 35 else file_name[:32] + "..."
+    if not display_name:
+        display_name = "Media File"
+    safe_name = html.escape(display_name)
 
-        display_name = file_name if len(file_name) <= 35 else file_name[:32] + "..."
-        if not display_name:
-            display_name = "Media File"
-        safe_name = html.escape(display_name)
+    mode_tag = "🎞 <b>Album Mode</b>" if is_album else "🎥 <b>Video Player</b>"
+    text = (
+        f"<blockquote>"
+        f"⚡ <b>TIMEPASS LEECH</b> • {mode_tag}\n"
+        f"📁 <code>{safe_name}</code>\n"
+        f"📊 <code>{bar}</code>\n"
+        f"💾 <b>{curr_str}</b> / {total_str} • ⚡ <b>{speed_str}</b> • ⏱ <b>{eta_str}</b>\n"
+        f"🔄 {action}"
+        f"</blockquote>"
+    )
 
-        mode_tag = "🎞 <b>Album Mode</b>" if is_album else "🎥 <b>Video Player</b>"
-        text = (
-            f"<blockquote>"
-            f"⚡ <b>TIMEPASS LEECH</b> • {mode_tag}\n"
-            f"📁 <code>{safe_name}</code>\n"
-            f"📊 <code>{bar}</code>\n"
-            f"💾 <b>{curr_str}</b> / {total_str} • ⚡ <b>{speed_str}</b> • ⏱ <b>{eta_str}</b>\n"
-            f"🔄 {action}"
-            f"</blockquote>"
-        )
+    buttons = []
+    # Real-time telemetry badges
+    info_row = []
+    if speed_str and speed_str != "0 B/s":
+        info_row.append(InlineKeyboardButton(f"⚡ {speed_str}", callback_data=f"hud:speed:{task_id}"))
+    if eta_str and eta_str != "00:00":
+        info_row.append(InlineKeyboardButton(f"⏱ {eta_str}", callback_data=f"hud:eta:{task_id}"))
+    if curr_str and curr_str != "0 B":
+        info_row.append(InlineKeyboardButton(f"💾 {curr_str}", callback_data=f"hud:size:{task_id}"))
+    if info_row:
+        buttons.append(info_row)
 
-        buttons = []
-        # Real-time telemetry badges
-        info_row = []
-        if speed_str and speed_str != "0 B/s":
-            info_row.append(InlineKeyboardButton(f"⚡ {speed_str}", callback_data=f"hud:speed:{task_id}"))
-        if eta_str and eta_str != "00:00":
-            info_row.append(InlineKeyboardButton(f"⏱ {eta_str}", callback_data=f"hud:eta:{task_id}"))
-        if curr_str and curr_str != "0 B":
-            info_row.append(InlineKeyboardButton(f"💾 {curr_str}", callback_data=f"hud:size:{task_id}"))
-        if info_row:
-            buttons.append(info_row)
+    buttons.append([InlineKeyboardButton("🛑 Cancel Task", callback_data=f"cancel:{task_id}")])
+    reply_markup = InlineKeyboardMarkup(buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-        buttons.append([InlineKeyboardButton("🛑 Cancel Task", callback_data=f"cancel:{task_id}")])
-        reply_markup = InlineKeyboardMarkup(buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
-
-        for attempt in range(3):
-            try:
-                edit_kwargs = dict(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=text,
-                    reply_markup=reply_markup
-                )
-                if HTML_PARSE_MODE:
-                    edit_kwargs["parse_mode"] = HTML_PARSE_MODE
-                await client.edit_message_text(**edit_kwargs)
-                break
-            except MessageNotModified:
-                break
-            except (FloodWait, FloodPremiumWait) as e:
-                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
-                logger.warning(f"FloodWait received for msg {message_id}: sleeping for {wait_s}s")
-                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
-                await asyncio.sleep(wait_s)
-            except Exception as e:
-                logger.debug(f"Failed to edit status message for {task_id}: {e}")
-                break
+    await safe_edit_status_text(
+        client=client,
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=reply_markup,
+        force=force,
+    )
 
 
 async def update_album_pipeline_dashboard(
@@ -255,141 +460,120 @@ async def update_album_pipeline_dashboard(
     """
     from bot.core.cleaner import get_free_disk_gb
 
-    msg_key = f"{chat_id}:{message_id}"
-    async with _get_msg_lock(chat_id, message_id):
-        now = time.time()
-        last_time = _LAST_UPDATE_TIMES.get(msg_key, 0)
-        min_interval = 2.0 if force else PROGRESS_UPDATE_INTERVAL
+    if not message_id or is_chat_flood_limited(chat_id):
+        return
 
-        if now - last_time < min_interval:
-            return
-
-        _LAST_UPDATE_TIMES[msg_key] = now
-        free_gb = get_free_disk_gb()
+    free_gb = get_free_disk_gb()
 
         # Upload section
-        if current_up:
-            alb_num = current_up.get("album_num", 1)
-            alb_cnt = current_up.get("count", 1)
-            alb_status = current_up.get("status", "Uploading media...")
-            cb = current_up.get("current", 0)
-            tb = current_up.get("total", 0)
-            if tb > 0 and cb > 0:
-                fn = current_up.get("file_name", "Media")
-                if len(fn) > 28:
-                    fn = fn[:25] + "..."
-                safe_fn = html.escape(fn)
-                sp = current_up.get("speed_str", "N/A")
-                bar = generate_bar(cb, tb, length=8)
-                pct = (cb / tb * 100.0)
-                up_text = (
-                    f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} • <code>{safe_fn}</code>\n"
-                    f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {format_size(tb)}) • ⚡ {sp}"
-                )
-            else:
-                up_text = f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} ({alb_cnt} videos) • <i>{alb_status}</i>"
+    if current_up:
+        alb_num = current_up.get("album_num", 1)
+        alb_cnt = current_up.get("count", 1)
+        alb_status = current_up.get("status", "Uploading media...")
+        cb = current_up.get("current", 0)
+        tb = current_up.get("total", 0)
+        if tb > 0 and cb > 0:
+            fn = current_up.get("file_name", "Media")
+            if len(fn) > 28:
+                fn = fn[:25] + "..."
+            safe_fn = html.escape(fn)
+            sp = current_up.get("speed_str", "N/A")
+            bar = generate_bar(cb, tb, length=8)
+            pct = (cb / tb * 100.0)
+            up_text = (
+                f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} • <code>{safe_fn}</code>\n"
+                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {format_size(tb)}) • ⚡ {sp}"
+            )
         else:
-            if uploaded_albums >= total_albums and total_albums > 0:
-                up_text = "📤 <b>Uploading:</b> ✅ <i>All albums uploaded!</i>"
-            else:
-                up_text = "📤 <b>Uploading:</b> <i>Waiting for downloads...</i>"
-
-        # Download section
-        if current_dl:
-            if isinstance(current_dl, dict) and "active_list" in current_dl:
-                active_list = current_dl["active_list"]
-                pack_tot = current_dl.get("chunk_total", len(active_list))
-                completed_in_pack = current_dl.get("completed_in_pack", 0)
-                lines = [f"📥 <b>Downloading:</b> Pack [{completed_in_pack}/{pack_tot}]"]
-                if active_list:
-                    for dl_item in active_list[:4]:
-                        fn = dl_item.get("file_name", "Media")
-                        if len(fn) > 28:
-                            fn = fn[:25] + "..."
-                        safe_fn = html.escape(fn)
-                        cb = dl_item.get("current", 0)
-                        tb = dl_item.get("total", 0)
-                        sp = dl_item.get("speed_str", "N/A")
-                        eta = dl_item.get("eta_str", "00:00")
-                        bar = generate_bar(cb, tb, length=8)
-                        pct = (cb / tb * 100.0) if tb > 0 else 0.0
-                        tot_s = format_size(tb) if tb > 0 else "..."
-                        if tb > 0:
-                            lines.append(
-                                f"• <code>{safe_fn}</code>\n"
-                                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {tot_s}) • ⚡ {sp}"
-                            )
-                        else:
-                            lines.append(f"• <code>{safe_fn}</code> — <i>{sp}</i>")
-                else:
-                    lines.append("• <i>Finalizing pack...</i>")
-                dl_text = "\n".join(lines)
-            else:
-                file_name = current_dl.get("file_name", "Media")
-                if len(file_name) > 30:
-                    file_name = file_name[:27] + "..."
-                safe_name = html.escape(file_name)
-                curr_b = current_dl.get("current", 0)
-                tot_b = current_dl.get("total", 0)
-                speed = current_dl.get("speed_str", "N/A")
-                eta = current_dl.get("eta_str", "N/A")
-                bar = generate_bar(curr_b, tot_b, length=8)
-                pct = (curr_b / tot_b * 100.0) if tot_b > 0 else 0.0
-                dl_text = (
-                    f"📥 <b>Downloading:</b> <code>{safe_name}</code>\n"
-                    f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(curr_b)} / {format_size(tot_b)}) • ⚡ {speed} • ⏱ {eta}"
-                )
+            up_text = f"📤 <b>Uploading:</b> Album {alb_num}/{total_albums} ({alb_cnt} videos) • <i>{alb_status}</i>"
+    else:
+        if uploaded_albums >= total_albums and total_albums > 0:
+            up_text = "📤 <b>Uploading:</b> ✅ <i>All albums uploaded!</i>"
         else:
-            if completed_files >= total_files and total_files > 0:
-                dl_text = "📥 <b>Downloading:</b> ✅ <i>All completed!</i>"
+            up_text = "📤 <b>Uploading:</b> <i>Waiting for downloads...</i>"
+
+    # Download section
+    if current_dl:
+        if isinstance(current_dl, dict) and "active_list" in current_dl:
+            active_list = current_dl["active_list"]
+            pack_tot = current_dl.get("chunk_total", len(active_list))
+            completed_in_pack = current_dl.get("completed_in_pack", 0)
+            lines = [f"📥 <b>Downloading:</b> Pack [{completed_in_pack}/{pack_tot}]"]
+            if active_list:
+                for dl_item in active_list[:4]:
+                    fn = dl_item.get("file_name", "Media")
+                    if len(fn) > 28:
+                        fn = fn[:25] + "..."
+                    safe_fn = html.escape(fn)
+                    cb = dl_item.get("current", 0)
+                    tb = dl_item.get("total", 0)
+                    sp = dl_item.get("speed_str", "N/A")
+                    eta = dl_item.get("eta_str", "00:00")
+                    bar = generate_bar(cb, tb, length=8)
+                    pct = (cb / tb * 100.0) if tb > 0 else 0.0
+                    tot_s = format_size(tb) if tb > 0 else "..."
+                    if tb > 0:
+                        lines.append(
+                            f"• <code>{safe_fn}</code>\n"
+                            f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(cb)} / {tot_s}) • ⚡ {sp}"
+                        )
+                    else:
+                        lines.append(f"• <code>{safe_fn}</code> — <i>{sp}</i>")
             else:
-                dl_text = "📥 <b>Downloading:</b> <i>Preparing next pack...</i>"
+                lines.append("• <i>Finalizing pack...</i>")
+            dl_text = "\n".join(lines)
+        else:
+            file_name = current_dl.get("file_name", "Media")
+            if len(file_name) > 30:
+                file_name = file_name[:27] + "..."
+            safe_name = html.escape(file_name)
+            curr_b = current_dl.get("current", 0)
+            tot_b = current_dl.get("total", 0)
+            speed = current_dl.get("speed_str", "N/A")
+            eta = current_dl.get("eta_str", "N/A")
+            bar = generate_bar(curr_b, tot_b, length=8)
+            pct = (curr_b / tot_b * 100.0) if tot_b > 0 else 0.0
+            dl_text = (
+                f"📥 <b>Downloading:</b> <code>{safe_name}</code>\n"
+                f"  └ <code>{bar}</code> {pct:.1f}% ({format_size(curr_b)} / {format_size(tot_b)}) • ⚡ {speed} • ⏱ {eta}"
+            )
+    else:
+        if completed_files >= total_files and total_files > 0:
+            dl_text = "📥 <b>Downloading:</b> ✅ <i>All completed!</i>"
+        else:
+            dl_text = "📥 <b>Downloading:</b> <i>Preparing next pack...</i>"
 
-        overall_pct = (completed_files / total_files * 100.0) if total_files > 0 else 0.0
-        overall_bar = generate_bar(completed_files, total_files, length=10)
+    overall_pct = (completed_files / total_files * 100.0) if total_files > 0 else 0.0
+    overall_bar = generate_bar(completed_files, total_files, length=10)
 
-        text = (
-            f"<blockquote>"
-            f"🎬 <b>ALBUM PIPELINE</b> • <b>{completed_files}/{total_files} Done</b> ({overall_pct:.0f}%)\n"
-            f"📊 <code>{overall_bar}</code>\n\n"
-            f"{dl_text}\n\n"
-            f"{up_text}\n\n"
-            f"🎞 <b>Albums:</b> {uploaded_albums}/{total_albums} • 💾 <b>Disk:</b> {free_gb:.1f} GB Free"
-            f"</blockquote>"
-        )
+    text = (
+        f"<blockquote>"
+        f"🎬 <b>ALBUM PIPELINE</b> • <b>{completed_files}/{total_files} Done</b> ({overall_pct:.0f}%)\n"
+        f"📊 <code>{overall_bar}</code>\n\n"
+        f"{dl_text}\n\n"
+        f"{up_text}\n\n"
+        f"🎞 <b>Albums:</b> {uploaded_albums}/{total_albums} • 💾 <b>Disk:</b> {free_gb:.1f} GB Free"
+        f"</blockquote>"
+    )
 
-        alb_buttons = [
-            [
-                InlineKeyboardButton(f"📊 {overall_pct:.0f}%", callback_data=f"hud:batch_prog:{batch_id}"),
-                InlineKeyboardButton(f"💾 {free_gb:.1f} GB Free", callback_data=f"hud:batch_disk:{batch_id}"),
-                InlineKeyboardButton(f"🎞 {uploaded_albums}/{total_albums}", callback_data=f"hud:batch_albs:{batch_id}")
-            ],
-            [InlineKeyboardButton("🛑 Cancel Entire Album", callback_data=f"cancel_batch:{batch_id}")]
-        ]
-        reply_markup = InlineKeyboardMarkup(alb_buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
+    alb_buttons = [
+        [
+            InlineKeyboardButton(f"📊 {overall_pct:.0f}%", callback_data=f"hud:batch_prog:{batch_id}"),
+            InlineKeyboardButton(f"💾 {free_gb:.1f} GB Free", callback_data=f"hud:batch_disk:{batch_id}"),
+            InlineKeyboardButton(f"🎞 {uploaded_albums}/{total_albums}", callback_data=f"hud:batch_albs:{batch_id}")
+        ],
+        [InlineKeyboardButton("🛑 Cancel Entire Album", callback_data=f"cancel_batch:{batch_id}")]
+    ]
+    reply_markup = InlineKeyboardMarkup(alb_buttons) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-        for attempt in range(3):
-            try:
-                edit_kwargs = dict(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=text,
-                    reply_markup=reply_markup
-                )
-                if HTML_PARSE_MODE:
-                    edit_kwargs["parse_mode"] = HTML_PARSE_MODE
-                await client.edit_message_text(**edit_kwargs)
-                break
-            except MessageNotModified:
-                break
-            except (FloodWait, FloodPremiumWait) as e:
-                wait_s = int(getattr(e, "value", 5) * 1.2) + 1
-                logger.warning(f"FloodWait received in album dashboard msg {message_id}: sleeping {wait_s}s")
-                _LAST_UPDATE_TIMES[msg_key] = time.time() + wait_s
-                await asyncio.sleep(wait_s)
-            except Exception as e:
-                logger.debug(f"Failed to edit album dashboard for {batch_id}: {e}")
-                break
+    await safe_edit_status_text(
+        client=client,
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=reply_markup,
+        force=force,
+    )
 
 
 def render_global_status_text(

@@ -40,6 +40,10 @@ from bot.core.cleaner import remove_path, async_remove_path, get_free_disk_gb
 from bot.core.progress import (
     update_status_message,
     update_album_pipeline_dashboard,
+    safe_delete_messages,
+    clear_message_tracking,
+    register_chat_flood_wait,
+    wait_for_chat_flood_cooldown,
     format_size,
     format_time
 )
@@ -655,34 +659,36 @@ class QueueManager:
         batch = self.batches.get(task.batch_id)
 
         # Update individual task status message: Delete upon success so chat stays clean
-        for attempt in range(3):
-            try:
-                if outcome == "Done":
-                    if not (batch and batch.is_album):
-                        await client.delete_messages(
-                            chat_id=task.chat_id,
-                            message_ids=task.status_msg_id
-                        )
-                elif outcome == "Cancelled":
-                    await client.edit_message_text(
-                        chat_id=task.chat_id,
-                        message_id=task.status_msg_id,
-                        text=f"<blockquote>🚫 <b>Task Cancelled</b>\n🔗 <code>{task.url}</code></blockquote>"
-                    )
+        if task.status_msg_id:
+            if outcome == "Done":
+                if not (batch and batch.is_album):
+                    await safe_delete_messages(client, task.chat_id, task.status_msg_id)
                 else:
-                    await client.edit_message_text(
-                        chat_id=task.chat_id,
-                        message_id=task.status_msg_id,
-                        text=f"<blockquote>❌ <b>Task Failed</b>\n🔗 <code>{task.url}</code>\n<b>Reason:</b> <code>{task.error_msg}</code></blockquote>"
-                    )
-                break  # Success
-            except (FloodWait, FloodPremiumWait) as fw:
-                wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-                logger.warning(f"FloodWait updating task status ({task.id}): sleeping {wait_s}s")
-                await asyncio.sleep(wait_s)
-            except (MessageNotModified, Exception) as e:
-                logger.debug(f"Could not update final task status for {task.id}: {e}")
-                break
+                    clear_message_tracking(task.chat_id, task.status_msg_id)
+            else:
+                clear_message_tracking(task.chat_id, task.status_msg_id)
+                msg_html = (
+                    f"<blockquote>🚫 <b>Task Cancelled</b>\n🔗 <code>{task.url}</code></blockquote>"
+                    if outcome == "Cancelled"
+                    else f"<blockquote>❌ <b>Task Failed</b>\n🔗 <code>{task.url}</code>\n<b>Reason:</b> <code>{task.error_msg}</code></blockquote>"
+                )
+                for attempt in range(3):
+                    try:
+                        await wait_for_chat_flood_cooldown(task.chat_id, min_gap=0.35)
+                        await client.edit_message_text(
+                            chat_id=task.chat_id,
+                            message_id=task.status_msg_id,
+                            text=msg_html
+                        )
+                        break  # Success
+                    except (FloodWait, FloodPremiumWait) as fw:
+                        wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                        register_chat_flood_wait(task.chat_id, wait_s)
+                        logger.warning(f"FloodWait updating task status ({task.id}): sleeping {wait_s}s")
+                        await asyncio.sleep(wait_s)
+                    except (MessageNotModified, Exception) as e:
+                        logger.debug(f"Could not update final task status for {task.id}: {e}")
+                        break
 
         # Batch progress check
         if not batch:
@@ -728,7 +734,7 @@ class QueueManager:
                     try:
                         u_set = await get_user_settings(batch.user_id)
                         if u_set.get("auto_delete_link", True):
-                            await client.delete_messages(chat_id=batch.chat_id, message_ids=batch.user_msg_id)
+                            await safe_delete_messages(client, batch.chat_id, batch.user_msg_id)
                             batch.user_msg_id = 0
                     except Exception as de:
                         logger.debug(f"Could not delete user source message: {de}")
@@ -1114,32 +1120,34 @@ class QueueManager:
                 await async_remove_path(p)
 
             # Finish dashboard message
-            if batch.cancel_event.is_set():
-                for attempt in range(3):
-                    try:
-                        await client.edit_message_text(
-                            chat_id=batch.chat_id,
-                            message_id=status_msg_id,
-                            text=f"<blockquote>🚫 <b>Album Batch Cancelled</b>\n🆔 <code>{batch.batch_id[:8]}</code></blockquote>"
-                        )
-                        break
-                    except (FloodWait, FloodPremiumWait) as fw:
-                        wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
-                        await asyncio.sleep(wait_s)
-                    except Exception:
-                        break
-            else:
-                try:
-                    await client.delete_messages(chat_id=batch.chat_id, message_ids=status_msg_id)
-                except Exception:
-                    pass
+            if status_msg_id:
+                clear_message_tracking(batch.chat_id, status_msg_id)
+                if batch.cancel_event.is_set():
+                    for attempt in range(3):
+                        try:
+                            await wait_for_chat_flood_cooldown(batch.chat_id, min_gap=0.35)
+                            await client.edit_message_text(
+                                chat_id=batch.chat_id,
+                                message_id=status_msg_id,
+                                text=f"<blockquote>🚫 <b>Album Batch Cancelled</b>\n🆔 <code>{batch.batch_id[:8]}</code></blockquote>"
+                            )
+                            break
+                        except (FloodWait, FloodPremiumWait) as fw:
+                            wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                            register_chat_flood_wait(batch.chat_id, wait_s)
+                            await asyncio.sleep(wait_s)
+                        except Exception:
+                            break
+                else:
+                    await safe_delete_messages(client, batch.chat_id, status_msg_id)
 
+            if not batch.cancel_event.is_set():
                 # Auto-delete user link message for album upon 100% success
                 if batch.done_count > 0 and batch.failed_count == 0 and batch.cancelled_count == 0 and batch.user_msg_id:
                     try:
                         u_set = await get_user_settings(batch.user_id)
                         if u_set.get("auto_delete_link", True):
-                            await client.delete_messages(chat_id=batch.chat_id, message_ids=batch.user_msg_id)
+                            await safe_delete_messages(client, batch.chat_id, batch.user_msg_id)
                             batch.user_msg_id = 0
                     except Exception as de:
                         logger.debug(f"Could not delete user album source message: {de}")
@@ -1187,14 +1195,15 @@ class QueueManager:
         for msg_text in messages_to_send:
             for attempt in range(3):
                 try:
+                    await wait_for_chat_flood_cooldown(batch.chat_id, min_gap=0.5)
                     send_kwargs = dict(chat_id=batch.chat_id, text=msg_text)
                     if HTML_PARSE_MODE:
                         send_kwargs["parse_mode"] = HTML_PARSE_MODE
                     await client.send_message(**send_kwargs)
-                    await asyncio.sleep(0.5)
                     break
                 except (FloodWait, FloodPremiumWait) as fw:
                     wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                    register_chat_flood_wait(batch.chat_id, wait_s)
                     logger.warning(f"FloodWait in batch summary send: sleeping {wait_s}s")
                     await asyncio.sleep(wait_s)
                 except Exception as e:

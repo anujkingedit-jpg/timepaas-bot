@@ -4,6 +4,7 @@ import json
 import uuid
 import asyncio
 import logging
+import weakref
 from pathlib import Path
 
 try:
@@ -55,6 +56,7 @@ except ImportError:
             self.supports_streaming = supports_streaming
 
 from bot.core.cleaner import remove_path, async_remove_path
+from bot.core.progress import register_chat_flood_wait, wait_for_chat_flood_cooldown
 from bot.core.telegram_manager import TelegramManager
 
 try:
@@ -70,13 +72,23 @@ _UPLOAD_SEMAPHORE = asyncio.Semaphore(4)
 _METADATA_SEMAPHORE = asyncio.Semaphore(4)
 # Per-chat delivery lock to guarantee sequential message delivery and prevent interleaving
 _CHAT_DELIVERY_LOCKS: dict[int, asyncio.Lock] = {}
+_LOOP_DELIVERY_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def get_chat_delivery_lock(chat_id: int) -> asyncio.Lock:
-    """Returns a FIFO lock per Telegram chat to serialize uploads and prevent race conditions."""
-    if chat_id not in _CHAT_DELIVERY_LOCKS:
-        _CHAT_DELIVERY_LOCKS[chat_id] = asyncio.Lock()
-    return _CHAT_DELIVERY_LOCKS[chat_id]
+    """Returns a FIFO lock per Telegram chat safely scoped to the running event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+        loop_map = _LOOP_DELIVERY_LOCKS.setdefault(loop, {})
+        if chat_id not in loop_map:
+            loop_map[chat_id] = asyncio.Lock()
+        return loop_map[chat_id]
+    except RuntimeError:
+        if chat_id not in _CHAT_DELIVERY_LOCKS:
+            _CHAT_DELIVERY_LOCKS[chat_id] = asyncio.Lock()
+        return _CHAT_DELIVERY_LOCKS[chat_id]
 
 
 async def get_document_type(file_path: Path) -> tuple[bool, bool, bool]:
@@ -329,6 +341,7 @@ async def upload_file(
                 )
                 for video_attempt in range(1, max_upload_retries + 1):
                     try:
+                        await wait_for_chat_flood_cooldown(chat_id, min_gap=0.8)
                         sent = await tx_client.send_video(
                             chat_id=chat_id,
                             video=str(file_path),
@@ -343,6 +356,7 @@ async def upload_file(
                         return sent
                     except (FloodWait, FloodPremiumWait) as fw:
                         wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                        register_chat_flood_wait(chat_id, wait_s)
                         logger.warning(
                             f"Telegram FloodWait in send_video: sleeping {wait_s}s (attempt {video_attempt}/{max_upload_retries})"
                         )
@@ -369,6 +383,7 @@ async def upload_file(
             doc_thumb = str(custom_thumb) if (custom_thumb and Path(custom_thumb).exists() and Path(custom_thumb).stat().st_size > 0) else None
             for doc_attempt in range(1, max_upload_retries + 1):
                 try:
+                    await wait_for_chat_flood_cooldown(chat_id, min_gap=0.8)
                     sent = await tx_client.send_document(
                         chat_id=chat_id,
                         document=str(file_path),
@@ -379,6 +394,7 @@ async def upload_file(
                     return sent
                 except (FloodWait, FloodPremiumWait) as fw:
                     wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                    register_chat_flood_wait(chat_id, wait_s)
                     logger.warning(
                         f"Telegram FloodWait in send_document: sleeping {wait_s}s (attempt {doc_attempt}/{max_upload_retries})"
                     )
@@ -453,6 +469,7 @@ async def upload_video_albums(
                     # Dynamic timeout based on batch size to prevent premature socket aborts
                     for attempt in range(3):
                         try:
+                            await wait_for_chat_flood_cooldown(chat_id, min_gap=1.2)
                             await asyncio.wait_for(
                                 client.send_media_group(chat_id=chat_id, media=media_group),
                                 timeout=timeout_sec
@@ -460,6 +477,7 @@ async def upload_video_albums(
                             break
                         except (FloodWait, FloodPremiumWait) as fw:
                             wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                            register_chat_flood_wait(chat_id, wait_s)
                             logger.warning(f"FloodWait in upload_video_albums: sleeping {wait_s}s")
                             await asyncio.sleep(wait_s)
                     await asyncio.sleep(2.0)
@@ -506,6 +524,7 @@ async def upload_single_to_dump(
         try:
             for attempt in range(1, max_retries + 1):
                 try:
+                    await wait_for_chat_flood_cooldown(dump_chat_id, min_gap=0.5)
                     sent = await tx_client.send_video(
                         chat_id=dump_chat_id,
                         video=str(file_path),
@@ -520,6 +539,7 @@ async def upload_single_to_dump(
                     break
                 except (FloodWait, FloodPremiumWait) as fw:
                     wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                    register_chat_flood_wait(dump_chat_id, wait_s)
                     logger.warning(
                         f"Telegram FloodWait in dump relay: sleeping {wait_s}s (attempt {attempt}/{max_retries})"
                     )
@@ -592,6 +612,7 @@ async def deliver_dumped_album(
                 delivered = False
                 for attempt in range(3):
                     try:
+                        await wait_for_chat_flood_cooldown(target_chat_id, min_gap=1.0)
                         await client.copy_messages(
                             chat_id=target_chat_id,
                             from_chat_id=dump_chat_id,
@@ -601,11 +622,13 @@ async def deliver_dumped_album(
                         break
                     except (FloodWait, FloodPremiumWait) as fw:
                         wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                        register_chat_flood_wait(target_chat_id, wait_s)
                         logger.warning(f"FloodWait in copy_messages: sleeping {wait_s}s (attempt {attempt + 1}/3)")
                         await asyncio.sleep(wait_s)
                     except Exception as ce:
                         logger.warning(f"copy_messages failed ({ce}); trying send_video fallback")
                         try:
+                            await wait_for_chat_flood_cooldown(target_chat_id, min_gap=1.0)
                             await client.send_video(
                                 chat_id=target_chat_id,
                                 video=item["file_id"],
@@ -618,6 +641,7 @@ async def deliver_dumped_album(
                             delivered = True
                         except (FloodWait, FloodPremiumWait) as fw2:
                             wait_s2 = int(getattr(fw2, "value", 5) * 1.2) + 1
+                            register_chat_flood_wait(target_chat_id, wait_s2)
                             logger.warning(f"FloodWait in send_video fallback: sleeping {wait_s2}s")
                             await asyncio.sleep(wait_s2)
                         except Exception as ve:
@@ -644,11 +668,13 @@ async def deliver_dumped_album(
 
                 for attempt in range(3):
                     try:
+                        await wait_for_chat_flood_cooldown(target_chat_id, min_gap=1.2)
                         await client.send_media_group(chat_id=target_chat_id, media=media_group)
                         delivered = True
                         break
                     except (FloodWait, FloodPremiumWait) as fw:
                         wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                        register_chat_flood_wait(target_chat_id, wait_s)
                         logger.warning(f"FloodWait in deliver_dumped_album send_media_group: sleeping {wait_s}s (attempt {attempt + 1}/3)")
                         await asyncio.sleep(wait_s)
                     except Exception as e:
@@ -658,6 +684,7 @@ async def deliver_dumped_album(
             if not delivered:
                 for copy_attempt in range(3):
                     try:
+                        await wait_for_chat_flood_cooldown(target_chat_id, min_gap=1.2)
                         await client.copy_messages(
                             chat_id=target_chat_id,
                             from_chat_id=dump_chat_id,
@@ -667,6 +694,7 @@ async def deliver_dumped_album(
                         break
                     except (FloodWait, FloodPremiumWait) as fw2:
                         wait_s2 = int(getattr(fw2, "value", 5) * 1.2) + 1
+                        register_chat_flood_wait(target_chat_id, wait_s2)
                         logger.warning(f"FloodWait in copy_messages fallback: sleeping {wait_s2}s (attempt {copy_attempt + 1}/3)")
                         await asyncio.sleep(wait_s2)
                     except Exception as copy_err:
@@ -704,10 +732,12 @@ async def upload_photo_albums(client, chat_id: int, image_paths: list[Path]):
                 continue
             media_group = [InputMediaPhoto(media=str(p)) for p in chunk]
             try:
+                await wait_for_chat_flood_cooldown(chat_id, min_gap=1.2)
                 await client.send_media_group(chat_id=chat_id, media=media_group)
                 await asyncio.sleep(1.5)  # Telegram rate limit buffer
             except (FloodWait, FloodPremiumWait) as fw:
                 wait_s = int(getattr(fw, "value", 5) * 1.2) + 1
+                register_chat_flood_wait(chat_id, wait_s)
                 await asyncio.sleep(wait_s)
                 await client.send_media_group(chat_id=chat_id, media=media_group)
             except Exception as e:

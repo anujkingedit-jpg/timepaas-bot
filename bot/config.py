@@ -40,7 +40,7 @@ for item in raw_admins.replace(";", ",").split(","):
 # Concurrency & Queue Configuration
 MAX_CONCURRENT_TASKS = int(os.getenv("MAX_CONCURRENT_TASKS", "8"))
 MAX_USER_TASKS = int(os.getenv("MAX_USER_TASKS", "50"))
-PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", "3.0"))
+PROGRESS_UPDATE_INTERVAL = float(os.getenv("PROGRESS_UPDATE_INTERVAL", "4.0"))
 MIN_FREE_DISK_GB = float(os.getenv("MIN_FREE_DISK_GB", "3.0"))
 ARIA2_CONNECTIONS = int(os.getenv("ARIA2_CONNECTIONS", "16"))
 ARIA2_RPC_PORT = int(os.getenv("ARIA2_RPC_PORT", "6800"))

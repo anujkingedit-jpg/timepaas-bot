@@ -29,6 +29,7 @@ except ImportError:
     InlineKeyboardButton = None
 from bot.config import MAX_USER_TASKS
 from bot.handlers.commands import is_authorized
+from bot.core.progress import safe_reply_text
 from bot.core.queue_manager import queue_manager, DownloadTask
 from bot.core.sorter import natural_sort_urls
 
@@ -140,7 +141,8 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
     # Check maximum allowed URLs per message (album mode supports larger batches up to 100)
     effective_max_tasks = max(MAX_USER_TASKS, 100) if is_album else MAX_USER_TASKS
     if len(clean_urls) > effective_max_tasks:
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"⚠️ You sent {len(clean_urls)} links. Only the first {effective_max_tasks} will be processed."
         )
         clean_urls = clean_urls[:effective_max_tasks]
@@ -150,14 +152,16 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
     available_slots = effective_max_tasks - current_active
 
     if available_slots <= 0:
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"🚫 **Queue Limit Exceeded:** You already have {current_active} active or queued tasks. "
             f"Please wait for them to finish or use `/cancelall`."
         )
         return
 
     if len(clean_urls) > available_slots:
-        await message.reply_text(
+        await safe_reply_text(
+            message,
             f"⚠️ Queue limit: You can only queue {available_slots} more task(s). "
             f"Processing first {available_slots} links."
         )
@@ -177,7 +181,8 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
             [InlineKeyboardButton("🛑 Cancel Entire Album", callback_data=f"cancel_batch:{batch_id}")]
         ]) if InlineKeyboardMarkup and InlineKeyboardButton else None
 
-        status_msg = await message.reply_text(status_text, reply_markup=reply_markup)
+        status_msg = await safe_reply_text(message, status_text, reply_markup=reply_markup)
+        status_msg_id = getattr(status_msg, "id", 0) or 0
 
         batch = queue_manager.register_batch(
             batch_id=batch_id,
@@ -185,7 +190,7 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
             user_id=user_id,
             total_count=len(clean_urls),
             is_album=True,
-            status_msg_id=status_msg.id,
+            status_msg_id=status_msg_id,
             user_msg_id=getattr(message, "id", 0)
         )
 
@@ -194,7 +199,7 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
                 client=client,
                 batch=batch,
                 urls=clean_urls,
-                status_msg_id=status_msg.id
+                status_msg_id=status_msg_id
             )
         )
         return
@@ -208,10 +213,6 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
         total_count=len(clean_urls),
         is_album=False,
         user_msg_id=getattr(message, "id", 0)
-    )
-
-    ack_msg = await message.reply_text(
-        f"<blockquote>📥 <b>Accepted {len(clean_urls)} link(s)</b>\n⏳ Initializing queue...</blockquote>"
     )
 
     for url in clean_urls:
@@ -230,28 +231,24 @@ async def process_submitted_urls(client: Client, message: Message, target_text: 
             f"</blockquote>"
         )
 
-        status_msg = await message.reply_text(
+        status_msg = await safe_reply_text(
+            message,
             status_text,
-            reply_markup=reply_markup
+            reply_markup=reply_markup,
+            min_gap=0.45 if len(clean_urls) > 1 else 0.0,
         )
+        status_msg_id = getattr(status_msg, "id", 0) or 0
 
         task = DownloadTask(
             id=task_id,
             user_id=user_id,
             chat_id=message.chat.id,
             url=url,
-            status_msg_id=status_msg.id,
+            status_msg_id=status_msg_id,
             batch_id=batch_id
         )
 
         await queue_manager.enqueue_task(task)
-        if len(clean_urls) > 1:
-            await asyncio.sleep(0.35)
-
-    try:
-        await ack_msg.delete()
-    except Exception:
-        pass
 
 
 @Client.on_message(filters.command("album") & filters.private)
